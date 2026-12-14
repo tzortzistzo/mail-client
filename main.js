@@ -1985,7 +1985,7 @@ function initUpdater() {
     setUpdate({ state: 'ready', version: i.version });
     if (Notification.isSupported()) {
       const n = new Notification({ title: 'Mail', body: `Η έκδοση ${i.version} είναι έτοιμη. Κάντε επανεκκίνηση για εγκατάσταση.`, icon: ICON });
-      n.on('click', () => updater.quitAndInstall());
+      n.on('click', () => installUpdate());
       n.show();
     }
   });
@@ -1999,7 +1999,13 @@ handle('update:check', async () => {
   await updater.checkForUpdates();
   return updateState;
 });
-handle('update:install', () => { if (updater) setImmediate(() => updater.quitAndInstall(false, true)); return true; });
+// Silent install: no installer wizard, the app closes, updates in the background and reopens by itself.
+function installUpdate() {
+  if (!updater) return;
+  app.isQuitting = true;
+  setImmediate(() => updater.quitAndInstall(true, true));
+}
+handle('update:install', () => { installUpdate(); return true; });
 handle('update:state', () => updateState);
 
 /* --------------------------------------------------------------- lifecycle */

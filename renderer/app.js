@@ -1556,7 +1556,7 @@ async function renderUpdatesTab(pb) {
       ${u.state === 'ready' ? '<button class="btn primary" id="u-install">Επανεκκίνηση και εγκατάσταση</button>' : '<button class="btn" id="u-check">Έλεγχος για ενημερώσεις</button>'}
     </div>
     ${u.state === 'downloading' ? `<label></label><div class="progress"><div style="width:${u.percent || 0}%"></div></div>` : ''}
-    <label></label><div class="hint">Η εφαρμογή ελέγχει αυτόματα για νέα έκδοση κατά την εκκίνηση και κάθε 4 ώρες. Οι ενημερώσεις κατεβαίνουν από το GitHub και εγκαθίστανται στην επόμενη επανεκκίνηση.</div>
+    <label></label><div class="hint">Η εφαρμογή ελέγχει αυτόματα για νέα έκδοση κατά την εκκίνηση και κάθε 4 ώρες. Κατεβαίνουν μόνο οι αλλαγές και η εγκατάσταση γίνεται αθόρυβα: η εφαρμογή κλείνει και ξανανοίγει μόνη της σε λίγα δευτερόλεπτα. Ρυθμίσεις, λογαριασμός και μηνύματα διατηρούνται.</div>
   </div>`;
   const c = $('#u-check', pb);
   if (c) c.onclick = () => api.invoke('update:check').catch((e) => toast(e.message));
