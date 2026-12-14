@@ -10,7 +10,7 @@ const call = async (ch, arg) => {
 contextBridge.exposeInMainWorld('api', {
   invoke: call,
   on: (ch, fn) => {
-    const allowed = ['conn:status', 'mailbox:changed', 'mail:new', 'select-message', 'win:state', 'win:focus', 'compose:save-and-close', 'update:status', 'outbox:changed', 'send:queued', 'send:done', 'send:failed', 'sync:progress', 'flags:changed', 'folders:status', 'send:warning'];
+    const allowed = ['conn:status', 'mailbox:changed', 'mail:new', 'select-message', 'win:state', 'win:focus', 'compose:save-and-close', 'update:status', 'outbox:changed', 'send:queued', 'send:done', 'send:failed', 'sync:progress', 'flags:changed', 'folders:status', 'send:warning', 'findatt:progress'];
     if (!allowed.includes(ch)) return;
     ipcRenderer.on(ch, (_, d) => fn(d));
   },

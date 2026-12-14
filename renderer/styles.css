@@ -399,3 +399,6 @@ body.viewer .content-toolbar { padding-left: 92px; }
 .att .ic .att-thumb { width: 26px; height: 26px; object-fit: cover; border-radius: 4px; display: block; }
 .thread-atts { padding: 4px 24px 6px; }
 .thread-atts .att { max-width: 300px; }
+
+.banner.info { background: color-mix(in srgb, var(--accent) 9%, var(--content-bg)); color: var(--text); }
+.banner.info .b-ic { color: var(--accent); }

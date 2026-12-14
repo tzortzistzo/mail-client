@@ -230,10 +230,19 @@ async function reloadCurrent(silent, opts = {}) {
   S.loading = true; renderFooter();
   const limit = Math.min(Math.max(60, S.items.length), 400);
   try {
-    const r = await api.invoke('messages:list', { path, limit, query: currentQuery() });
+    const finding = S.findAttachment && S.query === S.findAttachment.name;
+    if (finding) $('#list').innerHTML = `<div class="list-empty">${ICONS.spinner ? `<span class="st-ic" style="display:inline-block;width:16px;height:16px;vertical-align:middle">${ICONS.spinner}</span>` : ''} Αναζήτηση του αρχικού μηνύματος με «${esc(S.findAttachment.name)}» σε όλους τους φακέλους…</div>`;
+    const r = finding
+      ? await api.invoke('attachments:findOriginal', { name: S.findAttachment.name, from: S.findAttachment.from, exclude: S.findAttachment.exclude })
+      : await api.invoke('messages:list', { path, limit, query: currentQuery() });
     if (token !== S.listToken) return;
+    if (finding) S.findProgress = null;
     S.items = r.items; S.hasMore = r.hasMore; S.total = r.total; S.lastSync = new Date();
     buildRows(); renderList(); updateTitle();
+    if (finding) {
+      if (!S.rows.length) $('#list').innerHTML = `<div class="list-empty">Δεν βρέθηκε μήνυμα με συνημμένο «${esc(S.findAttachment.name)}». Ίσως το αρχικό διαγράφηκε ή στάλθηκε σε άλλο λογαριασμό.</div>`;
+      else selectRow(S.rows[0]);
+    }
     if (opts.selectUid) {
       const m = S.items.find((x) => x.uid === opts.selectUid && x.path === path);
       if (m) selectRow(S.rowOf.get(key(m)));
@@ -611,10 +620,11 @@ function renderCard(card, msg, sum, opts = {}) {
     <div class="card-body">
     ${authFail || spoof ? `<div class="banner danger"><span class="b-ic">${ICONS.warn}</span><span style="flex:1">${authFail ? 'Προσοχή: Η ταυτότητα του αποστολέα δεν επαληθεύτηκε (απέτυχε ο έλεγχος SPF/DKIM/DMARC). Το μήνυμα μπορεί να είναι πλαστό, μην ανοίγετε συνδέσμους ή συνημμένα.' : 'Προσοχή: Το εμφανιζόμενο όνομα περιέχει διαφορετική διεύθυνση email από τον πραγματικό αποστολέα.'}</span></div>` : ''}
     ${remote && !allow ? `<div class="banner"><span style="flex:1">Το απομακρυσμένο περιεχόμενο αυτού του μηνύματος έχει αποκλειστεί για την προστασία του απορρήτου σας.</span><button data-a="loadremote">Φόρτωση περιεχομένου</button><button data-a="alwaysremote">Πάντα από αυτόν τον αποστολέα</button></div>` : ''}
+    ${(msg.missingAtts || []).length ? `<div class="banner info"><span class="b-ic">${ICONS.clip}</span><span style="flex:1">Το κείμενο αναφέρει ${msg.missingAtts.map((n) => `«${esc(n)}»`).join(', ')}, αλλά ${msg.missingAtts.length > 1 ? 'τα αρχεία δεν περιέχονται' : 'το αρχείο δεν περιέχεται'} σε αυτό το μήνυμα. Συνήθως αφαιρούνται όταν κάποιος απαντά ή προωθεί. Το αρχείο βρίσκεται στο αρχικό μήνυμα.</span>${msg.missingAtts.map((n) => `<button data-findatt="${esc(n)}">Βρες το αρχικό${msg.missingAtts.length > 1 ? ': ' + esc(n) : ''}</button>`).join('')}</div>` : ''}
     ${msg.unsub ? `<div class="banner"><span style="flex:1">Αυτό το μήνυμα προέρχεται από λίστα αλληλογραφίας.</span><button data-a="unsub">Απεγγραφή</button></div>` : ''}
     ${att.length ? `<div class="attachments">
         <div class="att-summary">${plural(att.length, 'συνημμένο', 'συνημμένα')}, ${fmtSize(att.reduce((s, a) => s + a.size, 0))}${att.length > 1 ? ' <button data-a="saveall">Αποθήκευση όλων</button>' : ''}</div>
-        ${att.map(attChip).join('')}
+        ${att.map((a) => attChip(a)).join('')}
       </div>` : ''}
     <div class="msg-body"><iframe sandbox="allow-same-origin" referrerpolicy="no-referrer"></iframe></div>
     ${images.length ? `<div class="att-images">${images.map((a) => `<figure data-att="${esc(a.key)}" draggable="true"><img src="${a.thumb}" alt=""><figcaption>${esc(a.filename)} · ${fmtSize(a.size)} <button data-save="${esc(a.key)}">Αποθήκευση</button></figcaption></figure>`).join('')}</div>` : ''}
@@ -640,6 +650,7 @@ function renderCard(card, msg, sum, opts = {}) {
   $$('[data-a]', card).forEach((b) => b.onclick = (e) => { e.stopPropagation(); act(b.dataset.a, b); });
   $$('[data-save]', card).forEach((b) => b.onclick = (e) => { e.stopPropagation(); safe(() => api.invoke('attachment:save', { key: b.dataset.save })); });
   wireAttachments(card);
+  $$('[data-findatt]', card).forEach((b) => b.onclick = (e) => { e.stopPropagation(); findOriginal(b.dataset.findatt, sum); });
   $$('.addr-chip', card).forEach((el) => el.onclick = async (e) => {
     e.stopPropagation();
     const r = await api.invoke('menu:popup', [
@@ -661,6 +672,15 @@ function renderCard(card, msg, sum, opts = {}) {
   });
 }
 
+function findOriginal(name, sum) {
+  // search all folders for the file name (attachment names are indexed), keep the current message out of the way
+  $('#search-input').value = name;
+  $('#search').classList.add('has-text');
+  S.query = name; S.scope = 'all';
+  S.findAttachment = { name, exclude: key(sum), from: sum.from && sum.from.address };
+  openFolderKeepSearch();
+}
+
 function attIcon(a) {
   if (a.risky) return ICONS.warn;
   if (a.thumb) return `<img class="att-thumb" src="${a.thumb}" alt="">`;
@@ -668,6 +688,7 @@ function attIcon(a) {
   return ICONS.doc;
 }
 function attChip(a, extra) {
+  if (a.origin && !extra) extra = 'από ' + a.origin;
   return `<div class="att ${a.risky ? 'risky' : ''}" data-att="${esc(a.key)}" draggable="true" title="${a.risky ? 'Προσοχή: εκτελέσιμο αρχείο. ' : ''}Κλικ για προβολή · διπλό κλικ για άνοιγμα με την προεπιλεγμένη εφαρμογή · σύρετε για αποθήκευση">
     <span class="ic">${attIcon(a)}</span><div class="meta"><div class="fn">${esc(a.filename)}</div><div class="sz">${fmtSize(a.size)}${extra ? ' · ' + esc(extra) : ''}</div></div>
     <button class="dl" data-save="${esc(a.key)}" title="Αποθήκευση">${ICONS.download}</button></div>`;
@@ -1129,6 +1150,7 @@ async function filterMenu() {
 
 /* ---------------------------------------------------------------- events */
 function openFolderKeepSearch() {
+  if (S.findAttachment && S.query !== S.findAttachment.name) S.findAttachment = null;
   const q = S.query, sc = S.scope;
   S.selected.clear(); showReaderEmpty();
   S.query = q; S.scope = sc;
@@ -1255,6 +1277,18 @@ function setupEvents() {
     if (any) { renderSidebar(); updateTitle(); updateBadge(); }
   });
   api.on('sync:progress', renderSync);
+  api.on('findatt:progress', (p) => {
+    if (!S.findAttachment || S.query !== S.findAttachment.name || p.name !== S.findAttachment.name) return;
+    const have = new Set(S.items.map(key));
+    const fresh = p.items.filter((m) => !have.has(key(m)));
+    const first = !S.items.length && fresh.length;
+    if (fresh.length) { S.items.push(...fresh); S.total = S.items.length; buildRows(); renderList(); updateTitle(); }
+    const st = $('#scope-bar');
+    if (st && !p.done) st.innerHTML = `<span class="st-ic" style="display:inline-block;width:12px;height:12px">${ICONS.spinner}</span> Αναζήτηση σε «${esc(p.folder)}» (${p.index}/${p.count})…`;
+    else if (p.done) renderScopeBar();
+    if (!S.rows.length && !p.done) $('#list').innerHTML = `<div class="list-empty">Αναζήτηση του αρχικού μηνύματος με «${esc(p.name)}»…<br><small>${esc(p.folder)} (${p.index}/${p.count})</small></div>`;
+    if (first) selectRow(S.rows[0]);
+  });
   api.on('mail:new', () => { if (!VIEWER) refreshFolders(); });
   api.on('select-message', async ({ path, uid }) => {
     if (VIEWER) return;

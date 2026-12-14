@@ -13,6 +13,7 @@ const MailComposer = require('nodemailer/lib/mail-composer');
 const { simpleParser } = require('mailparser');
 const iconv = require('iconv-lite');
 const { convert: htmlToText } = require('html-to-text');
+const { parseTnef } = require('./tnef');
 
 if (process.env.MAIL_USER_DATA) app.setPath('userData', process.env.MAIL_USER_DATA);
 const log = require('electron-log/main');
@@ -463,7 +464,7 @@ const memCache = new Map();
 function loadCache(mbPath) {
   if (memCache.has(mbPath)) return memCache.get(mbPath);
   const c = readJSON(cacheFile(mbPath), { uidValidity: null, previews: {}, items: [] });
-  if (!c.summaries) c.summaries = {};
+  if (!c.summaries || c.v !== 2) { c.summaries = {}; c.v = 2; }
   memCache.set(mbPath, c);
   return c;
 }
@@ -564,6 +565,17 @@ function makePreview(text, isHtml) {
   return out.join(' ').replace(/[​-‍﻿͏­]/g, '').replace(/\s+/g, ' ').trim().slice(0, 240);
 }
 
+function attachmentNames(node) {
+  const out = [];
+  (function walk(n) {
+    if (!n) return;
+    if (n.childNodes && n.childNodes.length) { n.childNodes.forEach(walk); return; }
+    const name = (n.dispositionParameters && n.dispositionParameters.filename) || (n.parameters && n.parameters.name);
+    if (name && !/^image\d{3}\.(png|jpe?g|gif)$/i.test(name)) out.push(name);
+  })(node);
+  return out.slice(0, 20);
+}
+
 function safeIso(d) {
   const x = d ? new Date(d) : new Date();
   return isNaN(x) ? new Date().toISOString() : x.toISOString();
@@ -590,7 +602,8 @@ function summarize(m, mbPath, preview, hasAtt) {
     inReplyTo: e.inReplyTo || '',
     size: m.size || 0,
     preview: preview || '',
-    hasAtt: !!hasAtt
+    hasAtt: !!hasAtt,
+    atts: attachmentNames(m.bodyStructure)
   };
 }
 
@@ -824,9 +837,27 @@ async function getMessage({ path: mbPath, uid, markSeen = true }) {
     const parsed = await simpleParser(msg.source, { skipImageLinks: true, keepCidLinks: true });
     let html = parsed.html || '';
     const attachments = [];
-    (parsed.attachments || []).forEach((a, i) => {
+    // Expand Outlook winmail.dat and forwarded messages so their files show up as normal attachments.
+    const expanded = [];
+    for (const a of parsed.attachments || []) {
+      const ct = String(a.contentType || '').toLowerCase();
+      if (ct === 'application/ms-tnef' || ct === 'application/vnd.ms-tnef' || /^winmail\.dat$/i.test(a.filename || '')) {
+        const inner = parseTnef(a.content);
+        if (inner.length) { inner.forEach((x) => expanded.push({ ...x, size: x.content.length, origin: 'winmail.dat' })); continue; }
+      }
+      expanded.push(a);
+      if (ct === 'message/rfc822') {
+        try {
+          const fwd = await simpleParser(a.content, { skipImageLinks: true });
+          if (!a.filename) a.filename = (fwd.subject || 'Προωθημένο μήνυμα').slice(0, 80) + '.eml';
+          for (const x of fwd.attachments || []) if (!x.related) expanded.push({ ...x, origin: 'προωθημένο μήνυμα' });
+        } catch { }
+      }
+    }
+    expanded.forEach((a, i) => {
       const akey = key + '|' + i;
-      storeAttachment(akey, { filename: a.filename || ('συνημμένο-' + (i + 1)), contentType: a.contentType, content: a.content });
+      const fname = a.filename || ('συνημμένο-' + (i + 1));
+      storeAttachment(akey, { filename: fname, contentType: a.contentType, content: a.content });
       let usedInline = false;
       if (a.cid && html) {
         const re = new RegExp('cid:' + a.cid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
@@ -837,10 +868,19 @@ async function getMessage({ path: mbPath, uid, markSeen = true }) {
       }
       if (!usedInline) {
         const isImg = /^image\/(png|jpe?g|gif|webp|bmp)$/i.test(a.contentType || '') && a.content.length < 6 * 1024 * 1024;
-        attachments.push({ key: akey, filename: a.filename || ('συνημμένο-' + (i + 1)), size: a.size || a.content.length, contentType: a.contentType,
-          thumb: isImg ? `data:${a.contentType};base64,${a.content.toString('base64')}` : null, risky: RISKY_EXT.test(a.filename || '') });
+        attachments.push({ key: akey, filename: fname, size: a.size || a.content.length, contentType: a.contentType, origin: a.origin || null,
+          thumb: isImg ? `data:${a.contentType};base64,${a.content.toString('base64')}` : null, risky: RISKY_EXT.test(fname) });
       }
     });
+    // Files mentioned in the text as <name.pdf> but not attached (removed by the sender's mail program on reply/forward)
+    const have = new Set(attachments.map((x) => normText(x.filename)));
+    const missingAtts = [];
+    for (const m of String(parsed.text || '').matchAll(/<([^<>\r\n]{1,150}\.(?:pdf|docx?|xlsx?|pptx?|zip|rar|7z|csv|txt|jpe?g|png|heic|tiff?|msg|eml|odt|ods))>/gi)) {
+      const name = m[1].trim().replace(/^.*[\\/]/, '');
+      if (/^image\d{3}\.(png|jpe?g|gif)$/i.test(name)) continue;
+      if (have.has(normText(name)) || missingAtts.some((x) => normText(x) === normText(name))) continue;
+      missingAtts.push(name);
+    }
     const hasHtml = !!html;
     const rawHeader = (k) => parsed.headerLines.filter((h) => h.key === k).map((h) => h.line.replace(/\r?\n[ \t]+/g, ' ').replace(/^[^:]+:\s*/, ''));
     const auth = parseAuth(rawHeader('authentication-results').join('\n'), addrList(parsed.from)[0]);
@@ -869,7 +909,7 @@ async function getMessage({ path: mbPath, uid, markSeen = true }) {
       isPlain: !hasHtml,
       text: parsed.text || '',
       attachments,
-      auth, unsub, priority,
+      auth, unsub, priority, missingAtts,
       list: rawHeader('list-id').length > 0,
       flags: [...(msg.flags || [])]
     };
@@ -1120,11 +1160,11 @@ function getVocab(mbPath) {
   if (hit && hit.sig === sig) return hit.vocab;
   const vocab = new Map();
   const add = (uid, text) => { for (const w of tokenize(text)) { let set = vocab.get(w); if (!set) vocab.set(w, set = new Set()); set.add(uid); } };
-  for (const [uid, d] of Object.entries(idx.docs)) add(Number(uid), `${d.f} ${d.t} ${d.s} ${d.x}`);
+  for (const [uid, d] of Object.entries(idx.docs)) add(Number(uid), `${d.f} ${d.t} ${d.s} ${d.a || ''} ${d.x}`);
   if (sameV || !idx.uidValidity) {
     for (const [uid, m] of Object.entries(cache.summaries)) {
-      if (idx.docs[uid] && idx.docs[uid].x) continue;
-      add(Number(uid), `${addrText([m.from])} ${addrText([...(m.to || []), ...(m.cc || [])])} ${m.subject} ${m.preview}`);
+      if (idx.docs[uid] && idx.docs[uid].x) { if (m.atts && m.atts.length && !idx.docs[uid].a) add(Number(uid), m.atts.join(' ')); continue; }
+      add(Number(uid), `${addrText([m.from])} ${addrText([...(m.to || []), ...(m.cc || [])])} ${m.subject} ${(m.atts || []).join(' ')} ${m.preview}`);
     }
   }
   vocabMem.set(mbPath, { sig, vocab });
@@ -1252,7 +1292,7 @@ async function runSync() {
             } catch (e) { console.error('sync store', e.message); }
           }
           const e = m.envelope || {};
-          idx.docs[m.uid] = { f: addrText(e.from), t: addrText([...(e.to || []), ...(e.cc || [])]), s: e.subject || '', x: text.replace(/\s+/g, ' ').slice(0, 4000) };
+          idx.docs[m.uid] = { f: addrText(e.from), t: addrText([...(e.to || []), ...(e.cc || [])]), s: e.subject || '', a: attachmentNames(m.bodyStructure).join(' '), x: text.replace(/\s+/g, ' ').slice(0, 4000) };
           if (!cache.summaries[m.uid]) {
             const hasAtt = hasAttachments(m.bodyStructure);
             const pv = cache.previews[m.uid] || { p: makePreview(text, false), a: hasAtt };
@@ -1449,6 +1489,45 @@ async function searchAll(query) {
   const items = all.slice(0, 500);
   return { items, hasMore: false, total: all.length };
 }
+// Find the message that really carries a file that another message only mentions by name.
+async function findOriginalAttachment({ name, from, exclude }) {
+  if (!folderCache.length) await listFolders();
+  const want = normText(name);
+  const results = [];
+  const folders = folderCache.filter((f) => f.selectable && f.special !== '\\Junk');
+  const order = (f) => (f.special === '\\Inbox' ? 0 : f.special === '\\Archive' ? 1 : f.special === '\\Sent' ? 3 : f.special === '\\Trash' ? 4 : 2);
+  folders.sort((a, b) => order(a) - order(b));
+  const scan = async (crit, limitPerFolder) => {
+    for (const f of folders) {
+      try {
+        send('findatt:progress', { name, items: [], folder: f.name, index: folders.indexOf(f) + 1, count: folders.length });
+        const found = await withTimeout(syncConn.withBox(f.path, async (c, mb) => {
+          if (!mb.exists) return [];
+          let uids = ((await c.search(crit, { uid: true })) || []).sort((a, b) => b - a).slice(0, limitPerFolder);
+          if (!uids.length) return [];
+          const hits = [];
+          for await (const m of c.fetch(uidRanges(uids), { uid: true, bodyStructure: true }, { uid: true })) {
+            if (attachmentNames(m.bodyStructure).some((n) => normText(n) === want)) hits.push(m.uid);
+          }
+          hits.sort((a, b) => a - b);
+          return hits.length ? fetchSummaries(c, f.path, hits, mb.uidValidity) : [];
+        }, { readOnly: true }), 30000, 'timeout');
+        const keep = found.filter((m) => m.path + '|' + m.uid !== exclude);
+        results.push(...keep);
+        send('findatt:progress', { name, items: keep, folder: f.name, index: folders.indexOf(f) + 1, count: folders.length });
+      } catch (e) { console.error('findOriginal', f.path, e.message); }
+    }
+  };
+  if (from) await scan({ from }, 400);
+  if (!results.length) {
+    const base = name.replace(/\.[^.]+$/, '');
+    await scan({ or: [{ subject: base }, { body: name }] }, 200);
+  }
+  results.sort((a, b) => new Date(b.date) - new Date(a.date));
+  send('findatt:progress', { name, items: [], folder: '', index: folders.length, count: folders.length, done: true });
+  return { items: results, hasMore: false, total: results.length };
+}
+
 async function threadRelated({ messageIds = [], inReplyTo = [], exclude = [] }) {
   const sent = folderCache.find((f) => f.special === '\\Sent');
   if (!sent) return [];
@@ -1841,6 +1920,7 @@ handle('messages:undoMove', async ({ moves }) => {
   return true;
 });
 handle('thread:related', (q) => threadRelated(q));
+handle('attachments:findOriginal', (q) => findOriginalAttachment(q));
 handle('viewer:open', (q) => { openViewer(q); return true; });
 handle('rules:apply', async () => { const r = await applyRules(); return r.size; });
 handle('outbox:list', () => publicOutbox());
