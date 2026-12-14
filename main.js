@@ -1083,7 +1083,17 @@ function saveIndex(mbPath, now) {
 }
 const STOPWORDS = new Set(('και την τον το τα τη του της των τις σας μας σου μου για με σε στο στη στην στον στα στις στους απο ειναι να θα η ο οι ενα μια ενας που δεν μη ως αν οτι' +
   ' the and of to a an in for on at is are be with from by or this that').split(' '));
-function tokenize(t) { return normText(t).split(/[^\p{L}\p{N}@._-]+/u).map((w) => w.replace(/^[._-]+|[._-]+$/g, '')).filter((w) => w.length > 1); }
+function tokenize(t) {
+  const out = [];
+  for (let w of normText(t).split(/[^\p{L}\p{N}@._-]+/u)) {
+    w = w.replace(/^[._@-]+|[._@-]+$/g, '');
+    if (w.length < 2) continue;
+    out.push(w);
+    // also index the parts of e-mail addresses, domains and dashed words: manos@athos.gr -> manos, athos, gr
+    if (/[@._-]/.test(w)) for (const part of w.split(/[@._-]+/)) if (part.length > 1) out.push(part);
+  }
+  return out;
+}
 function editDist(a, b, max) {
   if (Math.abs(a.length - b.length) > max) return max + 1;
   let prev = Array.from({ length: b.length + 1 }, (_, k) => k);
@@ -1142,7 +1152,7 @@ function searchLocal(mbPath, q) {
   }
   return result ? [...result] : [];
 }
-function addrText(list) { return (list || []).map((a) => `${a.name || ''} ${a.address || ''}`).join(' '); }
+function addrText(list) { return (list || []).filter(Boolean).map((a) => `${a.name || ''} ${a.address || ''}`).join(' '); }
 
 /* ------------------------------------------------------ background sync */
 const MAX_SYNC_SIZE = 30 * 1024 * 1024;
