@@ -28,11 +28,11 @@ function longDate(iso) {
 
 function initials(a) {
   const n = (a && (a.name || a.address)) || '?';
-  const clean = n.replace(/["'<>()]/g, '').trim();
+  const clean = n.replace(/["'<>()]/g, '').trim().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
   if (a && a.name) {
-    const parts = clean.split(/\s+/).filter(Boolean);
+    const parts = clean.split(/\s+/).filter((p) => /\p{L}/u.test(p));
     if (parts.length >= 2) return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
-    return (parts[0] || '?').slice(0, 2).toUpperCase();
+    return (parts[0] || '?')[0].toUpperCase();
   }
   return clean.slice(0, 1).toUpperCase();
 }

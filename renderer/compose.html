@@ -13,6 +13,11 @@
   .send-btn:hover { background: var(--btn-hover); }
   .send-btn:disabled { opacity: .4; }
   .send-btn svg { width: 19px; height: 19px; }
+  .send-more { width: 16px; height: 28px; border: none; background: transparent; color: var(--text-2); padding: 7px 2px; border-radius: 5px; margin-left: -4px; }
+  .send-more:hover { background: var(--btn-hover); }
+  .send-more svg { width: 12px; height: 12px; }
+  .opt-badges { display: flex; gap: 6px; padding: 0 16px; }
+  .opt-badge { font-size: 11px; padding: 2px 8px; border-radius: 9px; background: var(--field-bg); color: var(--text-2); margin: 6px 0 0; }
   .fields { flex-shrink: 0; padding: 0 16px; }
   .frow { display: flex; align-items: flex-start; border-bottom: 1px solid var(--sep); min-height: 34px; padding: 4px 0; gap: 6px; }
   .frow > label { color: var(--text-2); width: 62px; text-align: right; flex-shrink: 0; padding-top: 5px; font-size: 13px; }
@@ -56,6 +61,7 @@
     <button class="tl-max" data-act="maximize" title="Μεγιστοποίηση"><svg viewBox="0 0 8 8"><path d="M2 2.2h3.6v3.6Z M6 5.8H2.4V2.2Z" fill="currentColor"/></svg></button>
   </div>
   <button class="send-btn" id="btn-send" title="Αποστολή (Ctrl+Enter)"></button>
+  <button class="send-more" id="btn-send-more" title="Αποστολή αργότερα και επιλογές"></button>
   <div class="title" id="win-title">Νέο μήνυμα</div>
   <button class="tbtn" id="btn-fmt" title="Μορφοποίηση"></button>
   <button class="tbtn" id="btn-attach" title="Επισύναψη αρχείων"></button>
@@ -68,6 +74,7 @@
   <div class="frow"><label>Θέμα:</label><div class="val"><input class="plain" id="subject" spellcheck="true"></div></div>
   <div class="frow"><label>Από:</label><div class="val"><span id="from" style="padding-top:4px"></span></div></div>
 </div>
+<div class="opt-badges" id="opt-badges"></div>
 <div class="fmt-bar" id="fmt-bar">
   <select id="fmt-font" title="Γραμματοσειρά">
     <option value="">Σύστημα</option><option>Arial</option><option>Calibri</option><option>Georgia</option><option>Helvetica</option><option>Times New Roman</option><option>Verdana</option><option>Courier New</option>

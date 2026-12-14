@@ -30,6 +30,7 @@
       <button class="tbtn" id="btn-getmail" title="Λήψη νέων μηνυμάτων (Ctrl+Shift+N)"></button>
       <button class="tbtn" id="btn-compose" title="Νέο μήνυμα (Ctrl+N)"></button>
     </header>
+    <div class="scope-bar" id="scope-bar" style="display:none"></div>
     <div id="list" tabindex="0"></div>
   </section>
   <div class="splitter" id="split-2"></div>
@@ -46,7 +47,8 @@
       <div class="tsep"></div>
       <button class="tbtn" data-cmd="flag" title="Σημαία (Ctrl+Shift+L)"></button>
       <button class="tbtn" data-cmd="unread" title="Σήμανση ως μη αναγνωσμένο (Ctrl+Shift+U)"></button>
-      <button class="tbtn" data-cmd="move" title="Μετακίνηση σε φάκελο"></button>
+      <button class="tbtn" data-cmd="move" title="Μετακίνηση σε φάκελο (Ctrl+Shift+M)"></button>
+      <button class="tbtn" data-cmd="more" title="Περισσότερα"></button>
       <div class="spacer"></div>
       <div class="search" id="search">
         <span id="search-ic"></span>
@@ -58,6 +60,7 @@
   </main>
 </div>
 <div id="toast"></div>
+<div id="link-status"></div>
 <script src="icons.js"></script>
 <script src="util.js"></script>
 <script src="app.js"></script>

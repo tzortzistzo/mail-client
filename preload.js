@@ -10,9 +10,10 @@ const call = async (ch, arg) => {
 contextBridge.exposeInMainWorld('api', {
   invoke: call,
   on: (ch, fn) => {
-    const allowed = ['conn:status', 'mailbox:changed', 'mail:new', 'select-message', 'win:state', 'win:focus', 'compose:save-and-close', 'update:status'];
+    const allowed = ['conn:status', 'mailbox:changed', 'mail:new', 'select-message', 'win:state', 'win:focus', 'compose:save-and-close', 'update:status', 'outbox:changed', 'send:queued', 'send:done', 'send:failed'];
     if (!allowed.includes(ch)) return;
     ipcRenderer.on(ch, (_, d) => fn(d));
   },
+  dragAttachment: (key) => ipcRenderer.send('attachment:drag', String(key)),
   pathForFile: (file) => { try { return webUtils.getPathForFile(file); } catch { return ''; } }
 });

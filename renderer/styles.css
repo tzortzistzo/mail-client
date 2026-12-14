@@ -252,7 +252,7 @@ body.sb-hidden .sidebar-toggle { left: 94px; }
 .att-summary { font-size: 12px; color: var(--text-2); width: 100%; display: flex; gap: 10px; align-items: center; }
 .att-summary button { border: none; background: none; color: var(--accent); padding: 0; font-size: 12px; cursor: pointer; }
 .msg-body { padding: 4px 0 0; }
-.msg-body iframe { width: 100%; border: 0; display: block; min-height: 120px; background: transparent; }
+.msg-body iframe { width: 100%; border: 0; display: block; height: 60px; background: transparent; }
 .multi { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; color: var(--text-2); user-select: none; }
 .multi .stack { width: 90px; height: 70px; position: relative; }
 .multi .stack div { position: absolute; inset: 0; border-radius: 8px; border: 1px solid var(--sep-strong); background: var(--card-bg); }
@@ -334,3 +334,48 @@ select.field { padding: 0 4px; }
 .update-pill button { border: none; background: var(--accent); color: #fff; border-radius: 5px; padding: 3px 9px; font-size: 11.5px; margin-top: 4px; }
 .progress { height: 4px; border-radius: 2px; background: var(--btn-active); overflow: hidden; margin-top: 5px; }
 .progress div { height: 100%; background: var(--accent); width: 0; transition: width .2s; }
+
+/* ---- v1.1 additions ---- */
+.sb-item .ic.warn { color: var(--danger); }
+.row-count { font-size: 11px; color: var(--text-2); border: 1px solid var(--sep-strong); border-radius: 5px; padding: 0 5px; line-height: 15px; flex-shrink: 0; align-self: center; }
+#list:focus .row.selected .row-count { color: #fff; border-color: rgba(255,255,255,.6); }
+.scope-bar { display: flex; align-items: center; gap: 6px; padding: 0 12px 8px 18px; font-size: 12px; color: var(--text-2); flex-shrink: 0; }
+.scope-bar button { border: none; background: var(--field-bg); border-radius: 6px; padding: 3px 10px; font-size: 12px; max-width: 150px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.scope-bar button.on { background: var(--accent); color: #fff; }
+.thread-head { padding: 16px 24px 6px; }
+.thread-head .t-subj { font-size: 17px; font-weight: 700; word-break: break-word; }
+.thread-head .t-count { font-size: 12px; color: var(--text-2); margin-top: 2px; }
+.msg-card.in-thread { margin: 10px 16px; border: 1px solid var(--sep); border-radius: 10px; overflow: hidden; background: var(--content-bg); }
+.msg-card.in-thread .msg-header { cursor: pointer; border-bottom-color: var(--sep); }
+.msg-card.collapsed .card-body, .msg-card.collapsed .hdr-collapsible { display: none; }
+.msg-card.collapsed .msg-header { border-bottom: none; }
+.hdr-snippet { display: none; font-size: 12px; color: var(--text-2); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.msg-card.collapsed .hdr-snippet { display: block; }
+.avatar.me { background: linear-gradient(180deg, #5fa8ff, #2f7be8); }
+.avatar svg { width: 22px; height: 22px; }
+.hdr-actions { display: flex; align-items: center; gap: 2px; }
+.tbtn.mini { width: 26px; height: 24px; padding: 4px; opacity: .0; transition: opacity .12s; }
+.msg-header:hover .tbtn.mini, .tbtn.mini:focus { opacity: 1; }
+.tbtn.mini svg { width: 16px; height: 16px; }
+.verified { width: 14px; height: 14px; display: inline-block; align-self: center; flex-shrink: 0; }
+.prio { color: var(--danger); font-weight: 800; }
+.banner.danger { background: color-mix(in srgb, var(--danger) 12%, var(--content-bg)); color: var(--text); }
+.banner .b-ic { width: 18px; height: 18px; color: var(--danger); flex-shrink: 0; }
+.att.risky { border-color: color-mix(in srgb, var(--danger) 55%, transparent); }
+.att.risky .ic { color: var(--danger); }
+.att-images { padding: 0 24px 20px; display: flex; flex-direction: column; gap: 14px; }
+.att-images figure { margin: 0; }
+.att-images img { max-width: 100%; border-radius: 6px; display: block; box-shadow: 0 0 0 1px var(--sep); }
+.att-images figcaption { font-size: 11.5px; color: var(--text-2); margin-top: 4px; }
+.att-images figcaption button { border: none; background: none; color: var(--accent); font-size: 11.5px; padding: 0 4px; cursor: pointer; }
+#link-status { position: fixed; left: 8px; bottom: 6px; max-width: 60vw; background: var(--card-bg); color: var(--text-2); border: 1px solid var(--sep-strong); border-radius: 6px; padding: 2px 8px; font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: 0; pointer-events: none; transition: opacity .1s; z-index: 150; }
+#link-status.show { opacity: 1; }
+.sheet-warn { width: 40px; height: 40px; margin: 0 auto 8px; color: #ff9500; }
+.rules { display: flex; flex-direction: column; gap: 8px; max-height: 300px; overflow-y: auto; }
+.rule { display: flex; align-items: center; gap: 6px; font-size: 12.5px; flex-wrap: wrap; padding: 8px; border-radius: 8px; background: var(--card-bg); border: 1px solid var(--sep); }
+.rule select.field { width: auto; max-width: 170px; }
+.rule input.field { width: 150px; }
+.rule .tbtn { width: 26px; height: 24px; margin-left: auto; }
+.prefs { width: 680px; }
+body.viewer #sidebar, body.viewer #list-col, body.viewer .splitter, body.viewer .sidebar-toggle, body.viewer .search { display: none !important; }
+body.viewer .content-toolbar { padding-left: 92px; }

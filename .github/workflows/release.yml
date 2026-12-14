@@ -46,14 +46,23 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - name: Build installer and publish GitHub Release v${{ needs.check.outputs.version }}
+      - name: Build installer
         shell: bash
         run: |
           set -o pipefail
-          npx electron-builder --win --x64 --publish always 2>&1 | tee build.log || {
+          npx electron-builder --win --x64 --publish never 2>&1 | tee build.log || {
             msg=$(tail -n 40 build.log | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
             echo "::error title=electron-builder failed::$msg"
             exit 1
           }
+          ls -la dist
+      - name: Publish GitHub Release v${{ needs.check.outputs.version }}
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          V=${{ needs.check.outputs.version }}
+          NOTES=$(awk "/^## $V/{f=1;next} /^## /{f=0} f" CHANGELOG.md)
+          [ -z "$NOTES" ] && NOTES="Έκδοση $V"
+          gh release create "v$V" --target "$GITHUB_SHA" --title "Mail $V" --notes "$NOTES" \
+            "dist/Mail-Setup-$V.exe" "dist/Mail-Setup-$V.exe.blockmap" "dist/latest.yml"

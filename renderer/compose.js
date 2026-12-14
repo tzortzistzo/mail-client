@@ -1,7 +1,7 @@
 'use strict';
 /* global ICONS, $, $$, esc, api, fmtSize, toast, debounce, setupTraffic, promptSheet */
 
-const C = { init: null, attachments: [], draftRef: null, dirty: false, sending: false, fields: {} };
+const C = { init: null, attachments: [], draftRef: null, dirty: false, sending: false, fields: {}, priority: 'normal', receipt: false };
 const EMAIL_RE = /^[^\s@<>(),;:"]+@[^\s@<>(),;:"]+\.[^\s@<>(),;:"]+$/;
 
 function parseAddrs(str) {
@@ -87,6 +87,7 @@ class AddrField {
 async function boot() {
   setupTraffic();
   $('#btn-send').innerHTML = ICONS.send;
+  $('#btn-send-more').innerHTML = ICONS.chevronDown;
   $('#btn-fmt').innerHTML = ICONS.format;
   $('#btn-attach').innerHTML = ICONS.clip;
   $('#btn-draft').innerHTML = ICONS.drafts;
@@ -105,6 +106,7 @@ async function boot() {
   $('#from').textContent = d.from && d.from.address ? (d.from.name ? `${d.from.name} <${d.from.address}>` : d.from.address) : '';
   C.attachments = d.attachments || [];
   C.draftRef = d.draftRef || null;
+  C.priority = d.priority || 'normal'; C.receipt = !!d.receipt; renderOpts();
   const sig = d.signature ? `<div><br></div><div class="signature">${esc(d.signature).replace(/\n/g, '<br>')}</div>` : '';
   let html;
   if (d.mode === 'draft') html = d.html || '<div><br></div>';
@@ -149,15 +151,67 @@ function collect() {
     html: $('#editor').innerHTML,
     attachments: C.attachments,
     inReplyTo: C.init.inReplyTo, references: C.init.references,
-    draftRef: C.draftRef, replyRef: C.init.replyRef
+    draftRef: C.draftRef, replyRef: C.init.replyRef,
+    priority: C.priority, receipt: C.receipt
   };
 }
 
-async function send() {
+function renderOpts() {
+  const b = [];
+  if (C.priority === 'high') b.push('Υψηλή προτεραιότητα');
+  if (C.receipt) b.push('Απόδειξη ανάγνωσης');
+  $('#opt-badges').innerHTML = b.map((x) => `<span class="opt-badge">${esc(x)}</span>`).join('');
+}
+
+function at(daysAhead, h, m) { const d = new Date(); d.setDate(d.getDate() + daysAhead); d.setHours(h, m, 0, 0); return d; }
+async function sendMoreMenu() {
+  const inHour = new Date(Date.now() + 3600e3);
+  const tonight = at(0, 21, 0);
+  const tomorrow = at(1, 8, 0);
+  const monday = (() => { const d = at(1, 8, 0); while (d.getDay() !== 1) d.setDate(d.getDate() + 1); return d; })();
+  const fmt = (d) => d.toLocaleString('el-GR', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false });
+  const opts = [['h', 'Σε 1 ώρα', inHour], ...(tonight > Date.now() + 600e3 ? [['t', 'Απόψε, ' + fmt(tonight), tonight]] : []), ['m', 'Αύριο, ' + fmt(tomorrow), tomorrow], ['w', 'Δευτέρα, ' + fmt(monday), monday]];
+  const r = await api.invoke('menu:popup', [
+    { label: 'Αποστολή αργότερα', submenu: [...opts.map(([id, label]) => ({ id: 'later:' + id, label })), { type: 'separator' }, { id: 'later:custom', label: 'Επιλογή ημερομηνίας και ώρας…' }] },
+    { type: 'separator' },
+    { id: 'prio', label: 'Υψηλή προτεραιότητα', checked: C.priority === 'high' },
+    { id: 'receipt', label: 'Ζήτηση απόδειξης ανάγνωσης', checked: C.receipt }
+  ]);
+  if (!r) return;
+  if (r === 'prio') { C.priority = C.priority === 'high' ? 'normal' : 'high'; renderOpts(); markDirty(); }
+  else if (r === 'receipt') { C.receipt = !C.receipt; renderOpts(); markDirty(); }
+  else if (r === 'later:custom') { const d = await pickDateTime(); if (d) send(d.getTime()); }
+  else if (r.startsWith('later:')) { const o = opts.find((x) => 'later:' + x[0] === r); if (o) send(o[2].getTime()); }
+}
+
+function pickDateTime() {
+  return new Promise((resolve) => {
+    const ov = document.createElement('div');
+    ov.className = 'overlay';
+    const d = new Date(Date.now() + 3600e3); d.setMinutes(0, 0, 0);
+    const pad = (n) => String(n).padStart(2, '0');
+    const val = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    ov.innerHTML = `<div class="sheet" style="width:360px"><h2>Αποστολή αργότερα</h2><div class="lead">Το Mail πρέπει να είναι ανοιχτό (ή στο system tray) τη στιγμή της αποστολής.</div>
+      <input class="field" type="datetime-local" id="dt" value="${val}">
+      <div class="sheet-actions"><div class="grow" id="dt-err"></div><button class="btn" id="dt-c">Ακύρωση</button><button class="btn primary" id="dt-ok">Προγραμματισμός</button></div></div>`;
+    document.body.appendChild(ov);
+    const done = (v) => { ov.remove(); resolve(v); };
+    $('#dt-c', ov).onclick = () => done(null);
+    $('#dt-ok', ov).onclick = () => {
+      const t = new Date($('#dt', ov).value);
+      if (isNaN(t) || t < Date.now() + 30e3) { $('#dt-err', ov).textContent = 'Επιλέξτε μελλοντική ώρα.'; return; }
+      done(t);
+    };
+  });
+}
+
+async function send(sendAt) {
   if (C.sending) return;
+  if (typeof sendAt !== 'number') sendAt = null;
   const bad = [...C.fields.to.invalid(), ...C.fields.cc.invalid(), ...C.fields.bcc.invalid()];
   if (bad.length) return toast(`Μη έγκυρη διεύθυνση: ${bad[0].address}`);
   const d = collect();
+  if (sendAt) d.sendAt = sendAt;
   if (!d.to && !d.cc && !d.bcc) { toast('Προσθέστε τουλάχιστον έναν παραλήπτη.'); C.fields.to.input.focus(); return; }
   if (!d.subject.trim() && !confirm('Το μήνυμα δεν έχει θέμα. Αποστολή ούτως ή άλλως;')) return;
   const total = C.attachments.reduce((s, a) => s + (a.size || 0), 0);
@@ -168,6 +222,7 @@ async function send() {
     const r = await api.invoke('compose:send', d);
     C.dirty = false;
     if (r && r.warning) alert(r.warning);
+    C.dirty = false;
     api.invoke('win:action', 'close');
   } catch (e) {
     C.sending = false; b.disabled = false; b.innerHTML = ICONS.send;
@@ -186,7 +241,8 @@ async function saveDraft(silent, thenClose) {
 }
 
 function wire() {
-  $('#btn-send').onclick = send;
+  $('#btn-send').onclick = () => send();
+  $('#btn-send-more').onclick = sendMoreMenu;
   $('#btn-draft').onclick = () => saveDraft(false);
   $('#btn-fmt').onclick = () => document.body.classList.toggle('show-fmt');
   $('#toggle-cc').onclick = () => { $$('.cc-row').forEach((r) => r.style.display = r.style.display === 'none' ? '' : 'none'); };

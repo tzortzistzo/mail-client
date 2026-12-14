@@ -1,7 +1,7 @@
 'use strict';
 const {
   app, BrowserWindow, ipcMain, safeStorage, shell, dialog, Notification,
-  Menu, nativeTheme, nativeImage, screen
+  Menu, nativeTheme, nativeImage, screen, Tray, session, clipboard
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -34,7 +34,13 @@ const DEFAULT_SETTINGS = {
   notifications: true,
   markReadOnOpen: true,
   previewLines: 2,
-  translucentSidebar: true
+  translucentSidebar: true,
+  conversations: true,
+  sendDelay: 5,
+  runInBackground: true,
+  startWithWindows: false,
+  showAuthWarnings: true,
+  rules: []
 };
 function readJSON(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
@@ -129,7 +135,17 @@ function createMainWindow() {
     cfg.windowState = { ...b, maximized };
     saveConfig();
   };
-  mainWin.on('close', saveState);
+  mainWin.on('close', (e) => {
+    saveState();
+    if (cfg.settings.runInBackground && cfg.account && !app.isQuitting && tray) {
+      e.preventDefault();
+      mainWin.hide();
+      if (!cfg.trayHintShown && Notification.isSupported()) {
+        cfg.trayHintShown = true; saveConfig();
+        new Notification({ title: 'Mail', body: 'Το Mail συνεχίζει να λειτουργεί στο παρασκήνιο για να σας ειδοποιεί για νέα μηνύματα. Κλείσιμο από το εικονίδιο στη γραμμή εργασιών.', icon: ICON }).show();
+      }
+    }
+  });
   mainWin.on('maximize', () => send('win:state', { maximized: true }));
   mainWin.on('unmaximize', () => send('win:state', { maximized: false }));
   mainWin.on('focus', () => send('win:focus', true));
@@ -146,7 +162,43 @@ function hardenWebContents(wc) {
     if (!e.isMainFrame) { e.preventDefault(); if (/^https?:|^mailto:/i.test(e.url)) openExternalSafe(e.url); }
   });
   wc.on('before-input-event', (e, input) => {
-    if (input.type === 'keyDown' && input.key === 'F12') wc.toggleDevTools();
+    if (input.type !== 'keyDown') return;
+    if (input.key === 'F12') wc.toggleDevTools();
+    if (input.control && (input.key === '=' || input.key === '+')) { wc.setZoomLevel(Math.min(4, wc.getZoomLevel() + 0.5)); e.preventDefault(); }
+    if (input.control && input.key === '-') { wc.setZoomLevel(Math.max(-3, wc.getZoomLevel() - 0.5)); e.preventDefault(); }
+    if (input.control && input.key === '0') { wc.setZoomLevel(0); e.preventDefault(); }
+  });
+  wc.on('context-menu', (e, p) => {
+    const items = [];
+    if (p.misspelledWord) {
+      for (const sug of p.dictionarySuggestions.slice(0, 6)) items.push({ label: sug, click: () => wc.replaceMisspelling(sug) });
+      if (!p.dictionarySuggestions.length) items.push({ label: 'Καμία πρόταση', enabled: false });
+      items.push({ label: 'Προσθήκη στο λεξικό', click: () => wc.session.addWordToSpellCheckerDictionary(p.misspelledWord) });
+      items.push({ type: 'separator' });
+    }
+    if (p.linkURL && /^(https?|mailto):/i.test(p.linkURL)) {
+      items.push({ label: 'Άνοιγμα συνδέσμου', click: () => openExternalSafe(p.linkURL) });
+      items.push({ label: 'Αντιγραφή συνδέσμου', click: () => clipboard.writeText(p.linkURL.replace(/^mailto:/i, '')) });
+      items.push({ type: 'separator' });
+    }
+    if (p.isEditable) {
+      items.push({ label: 'Αναίρεση', role: 'undo', enabled: p.editFlags.canUndo });
+      items.push({ label: 'Επανάληψη', role: 'redo', enabled: p.editFlags.canRedo });
+      items.push({ type: 'separator' });
+      items.push({ label: 'Αποκοπή', role: 'cut', enabled: p.editFlags.canCut });
+      items.push({ label: 'Αντιγραφή', role: 'copy', enabled: p.editFlags.canCopy });
+      items.push({ label: 'Επικόλληση', role: 'paste', enabled: p.editFlags.canPaste });
+      items.push({ label: 'Επικόλληση ως απλό κείμενο', role: 'pasteAndMatchStyle', enabled: p.editFlags.canPaste });
+      items.push({ label: 'Επιλογή όλων', role: 'selectAll' });
+    } else if (p.selectionText) {
+      items.push({ label: 'Αντιγραφή', role: 'copy' });
+      items.push({ label: `Αναζήτηση στο Google για «${p.selectionText.slice(0, 24)}${p.selectionText.length > 24 ? '…' : ''}»`, click: () => shell.openExternal('https://www.google.com/search?q=' + encodeURIComponent(p.selectionText)) });
+    } else if (p.mediaType === 'image' && p.srcURL && p.srcURL.startsWith('data:')) {
+      items.push({ label: 'Αντιγραφή εικόνας', click: () => wc.copyImageAt(p.x, p.y) });
+    }
+    if (!items.length) return;
+    while (items.length && items[items.length - 1].type === 'separator') items.pop();
+    Menu.buildFromTemplate(items).popup({ window: BrowserWindow.fromWebContents(wc) });
   });
 }
 
@@ -476,6 +528,7 @@ function summarize(m, mbPath, preview, hasAtt) {
     date: safeIso(e.date || m.internalDate),
     received: m.internalDate ? new Date(m.internalDate).toISOString() : null,
     messageId: e.messageId || '',
+    inReplyTo: e.inReplyTo || '',
     size: m.size || 0,
     preview: preview || '',
     hasAtt: !!hasAtt
@@ -627,10 +680,23 @@ async function getMessage({ path: mbPath, uid, markSeen = true }) {
         }
       }
       if (!usedInline) {
-        attachments.push({ key: akey, filename: a.filename || ('συνημμένο-' + (i + 1)), size: a.size || a.content.length, contentType: a.contentType });
+        const isImg = /^image\/(png|jpe?g|gif|webp|bmp)$/i.test(a.contentType || '') && a.content.length < 6 * 1024 * 1024;
+        attachments.push({ key: akey, filename: a.filename || ('συνημμένο-' + (i + 1)), size: a.size || a.content.length, contentType: a.contentType,
+          thumb: isImg ? `data:${a.contentType};base64,${a.content.toString('base64')}` : null, risky: RISKY_EXT.test(a.filename || '') });
       }
     });
     const hasHtml = !!html;
+    const rawHeader = (k) => parsed.headerLines.filter((h) => h.key === k).map((h) => h.line.replace(/\r?\n[ \t]+/g, ' ').replace(/^[^:]+:\s*/, ''));
+    const auth = parseAuth(rawHeader('authentication-results').join('\n'), addrList(parsed.from)[0]);
+    let unsub = null;
+    const lu = rawHeader('list-unsubscribe')[0];
+    if (lu) {
+      const links = [...lu.matchAll(/<([^>]+)>/g)].map((m) => m[1].trim());
+      const post = /One-Click/i.test(rawHeader('list-unsubscribe-post')[0] || '');
+      unsub = { http: links.find((l) => /^https:/i.test(l)) || links.find((l) => /^http:/i.test(l)) || null, mailto: links.find((l) => /^mailto:/i.test(l)) || null, oneClick: post };
+      if (!unsub.http && !unsub.mailto) unsub = null;
+    }
+    const priority = parsed.priority || 'normal';
     res = {
       path: mbPath, uid,
       subject: parsed.subject || '',
@@ -647,6 +713,8 @@ async function getMessage({ path: mbPath, uid, markSeen = true }) {
       isPlain: !hasHtml,
       text: parsed.text || '',
       attachments,
+      auth, unsub, priority,
+      list: rawHeader('list-id').length > 0,
       flags: [...(msg.flags || [])]
     };
     parsedCache.set(key, res);
@@ -677,20 +745,21 @@ async function setFlags({ path: mbPath, uids, add = [], remove = [] }) {
 }
 
 async function moveMessages({ path: mbPath, uids, dest }) {
-  if (mbPath === dest) return true;
-  await withMailbox(mbPath, (c) => c.messageMove(uidSet(uids), dest, { uid: true }));
+  if (mbPath === dest) return { dest, uids: [] };
+  const r = await withMailbox(mbPath, (c) => c.messageMove(uidSet(uids), dest, { uid: true }));
   for (const u of uids) parsedCache.delete(mbPath + '|' + u);
-  return true;
+  let newUids = [];
+  if (r && r.uidMap) newUids = uids.map((u) => r.uidMap.get(Number(u))).filter(Boolean);
+  return { dest, uids: newUids };
 }
 
 async function deleteMessages({ path: mbPath, uids }) {
   const trash = await specialFolder('\\Trash', 'Trash');
   if (!trash || trash === mbPath) {
     await withMailbox(mbPath, (c) => c.messageDelete(uidSet(uids), { uid: true }));
-  } else {
-    await moveMessages({ path: mbPath, uids, dest: trash });
+    return { dest: null, uids: [] };
   }
-  return true;
+  return moveMessages({ path: mbPath, uids, dest: trash });
 }
 
 async function archiveMessages({ path: mbPath, uids }) {
@@ -703,7 +772,8 @@ async function junkMessages({ path: mbPath, uids, notJunk }) {
   if (notJunk) dest = 'INBOX';
   else dest = await specialFolder('\\Junk', 'Junk');
   try { await setFlags({ path: mbPath, uids, add: [notJunk ? '$NotJunk' : '$Junk'], remove: [notJunk ? '$Junk' : '$NotJunk'] }); } catch { }
-  return moveMessages({ path: mbPath, uids, dest });
+  const inbox = folderCache.find((f) => f.special === '\\Inbox');
+  return moveMessages({ path: mbPath, uids, dest: notJunk && inbox ? inbox.path : dest });
 }
 
 async function emptyFolder({ path: mbPath }) {
@@ -739,8 +809,16 @@ function buildMail(d, session) {
       if (s) attachments.push({ filename: s.filename, content: s.content, contentType: s.contentType });
     }
   }
-  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body style="font-family: -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 14px; line-height: 1.45;">${d.html || ''}</body></html>`;
+  let body = d.html || '';
+  body = body.replace(/(<img\b[^>]*?\bsrc=["'])data:(image\/[a-z0-9.+-]+);base64,([^"']+)(["'])/gi, (m0, pre, type, b64, post) => {
+    const cid = crypto.randomUUID() + '@mail';
+    attachments.push({ cid, content: Buffer.from(b64, 'base64'), contentType: type, filename: 'image.' + (type.split('/')[1] || 'png').replace('jpeg', 'jpg'), contentDisposition: 'inline' });
+    return pre + 'cid:' + cid + post;
+  });
+  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body style="font-family: -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 14px; line-height: 1.45;">${body}</body></html>`;
   const text = htmlToText(d.html || '', { wordwrap: 78, selectors: [{ selector: 'img', format: 'skip' }] });
+  const headers = { 'X-Mailer': 'Mail for Windows' };
+  if (d.receipt) headers['Disposition-Notification-To'] = a.email;
   return {
     from: { name: a.name || '', address: a.email },
     to: d.to || '', cc: d.cc || '', bcc: d.bcc || '',
@@ -750,7 +828,8 @@ function buildMail(d, session) {
     references: d.references && d.references.length ? d.references : undefined,
     messageId: d.messageId || `<${crypto.randomUUID()}@${domainOf(a.email)}>`,
     date: new Date(),
-    headers: { 'X-Mailer': 'Mail for Windows' }
+    priority: d.priority === 'high' ? 'high' : (d.priority === 'low' ? 'low' : 'normal'),
+    headers
   };
 }
 
@@ -802,6 +881,192 @@ async function saveDraft(d, session) {
   return { path: drafts, uid: r && r.uid ? r.uid : null };
 }
 
+
+/* ------------------------------------------------------- authentication */
+function parseAuth(raw, from) {
+  if (!raw) return null;
+  const first = raw.split('\n')[0];
+  const get = (k) => { const m = new RegExp('\\b' + k + '\\s*=\\s*([a-z]+)', 'i').exec(first); return m ? m[1].toLowerCase() : null; };
+  const spf = get('spf'), dkim = get('dkim'), dmarc = get('dmarc');
+  let verdict = 'none';
+  if (dmarc === 'pass' || dkim === 'pass' || spf === 'pass') verdict = 'pass';
+  if (dmarc === 'fail' || (spf === 'fail' && dkim !== 'pass') || (dkim === 'fail' && spf !== 'pass' && dmarc !== 'pass')) verdict = 'fail';
+  return { spf, dkim, dmarc, verdict };
+}
+
+/* --------------------------------------------------------------- outbox */
+const OUTBOX_FILE = path.join(USER, 'outbox.json');
+const OUTBOX_DIR = path.join(USER, 'outbox-files');
+fs.mkdirSync(OUTBOX_DIR, { recursive: true });
+let outbox = readJSON(OUTBOX_FILE, []).map((o) => ({ ...o, sending: false }));
+let outboxTimer = null;
+function publicOutbox() {
+  return outbox.map((o) => ({ id: o.id, at: o.at, kind: o.kind, error: o.error || null, sending: !!o.sending,
+    to: o.data.to, cc: o.data.cc, subject: o.data.subject, html: o.data.html, attachments: (o.data.attachments || []).map((a) => ({ name: a.name, size: a.size })) }));
+}
+function saveOutbox() { writeJSON(OUTBOX_FILE, outbox.map(({ sending, ...o }) => o)); send('outbox:changed', publicOutbox()); }
+function cleanupOutboxFiles(o) {
+  for (const a of o.data.attachments || []) if (a.temp) { try { fs.unlinkSync(a.path); } catch { } }
+}
+async function queueSend(d, sessionMap, at, kind) {
+  const data = { ...d, attachments: [] };
+  for (const a of d.attachments || []) {
+    if (a.kind === 'cached') {
+      const src = (sessionMap && sessionMap.get(a.key)) || attStore.get(a.key);
+      if (!src) continue;
+      const f = path.join(OUTBOX_DIR, crypto.randomUUID().slice(0, 8) + '-' + safeName(src.filename));
+      fs.writeFileSync(f, src.content);
+      data.attachments.push({ kind: 'file', path: f, name: src.filename, size: src.content.length, temp: true });
+    } else data.attachments.push(a);
+  }
+  data.messageId = `<${crypto.randomUUID()}@${domainOf(cfg.account.email)}>`;
+  const item = { id: crypto.randomUUID(), at, kind, data };
+  outbox.push(item);
+  saveOutbox();
+  scheduleOutbox();
+  send('send:queued', { id: item.id, at, kind, subject: d.subject || '' });
+  return item;
+}
+function scheduleOutbox() {
+  clearTimeout(outboxTimer);
+  const pending = outbox.filter((o) => !o.sending && !o.error);
+  if (!pending.length) return;
+  const next = Math.min(...pending.map((o) => o.at));
+  outboxTimer = setTimeout(processOutbox, Math.max(250, Math.min(next - Date.now(), 30000)));
+}
+let processing = false;
+async function processOutbox() {
+  if (processing) return;
+  processing = true;
+  try {
+    const due = outbox.filter((o) => !o.sending && !o.error && o.at <= Date.now());
+    for (const o of due) {
+      o.sending = true; send('outbox:changed', publicOutbox());
+      try {
+        const r = await sendMessage(o.data, null);
+        outbox = outbox.filter((x) => x.id !== o.id);
+        cleanupOutboxFiles(o);
+        send('send:done', { id: o.id, subject: o.data.subject, warning: r.warning });
+        send('mailbox:changed', { path: '*' });
+      } catch (err) {
+        o.sending = false; o.error = friendlyError(err);
+        notify('Αποτυχία αποστολής', `«${o.data.subject || '(Χωρίς θέμα)'}»: ${o.error}`);
+        send('send:failed', { id: o.id, error: o.error });
+      }
+      saveOutbox();
+    }
+  } finally { processing = false; scheduleOutbox(); }
+}
+function notify(title, body, onClick) {
+  if (!Notification.isSupported()) return;
+  const n = new Notification({ title, body, icon: ICON });
+  n.on('click', () => { focusMain(); if (onClick) onClick(); });
+  n.show();
+}
+
+/* ---------------------------------------------------------------- rules */
+function ruleCriteria(r) {
+  const v = r.value;
+  switch (r.field) {
+    case 'from': return { from: v };
+    case 'to': return { or: [{ to: v }, { cc: v }] };
+    case 'subject': return { subject: v };
+    case 'body': return { body: v };
+    default: return { or: [{ from: v }, { subject: v }, { to: v }] };
+  }
+}
+async function applyRules({ uidRange } = {}) {
+  const rules = (cfg.settings.rules || []).filter((r) => r.enabled !== false && r.value && r.action);
+  const result = new Map();
+  if (!rules.length || !cfg.account) return result;
+  if (!folderCache.length) await listFolders();
+  const inbox = (folderCache.find((f) => f.special === '\\Inbox') || { path: 'INBOX' }).path;
+  const dests = {};
+  for (const r of rules) {
+    if (r.action === 'trash') dests[r.id] = await specialFolder('\\Trash', 'Trash');
+    else if (r.action === 'junk') dests[r.id] = await specialFolder('\\Junk', 'Junk');
+    else if (r.action === 'archive') dests[r.id] = await specialFolder('\\Archive', 'Archive');
+    else if (r.action === 'move') dests[r.id] = r.dest;
+  }
+  await withMailbox(inbox, async (c) => {
+    for (const r of rules) {
+      let crit = ruleCriteria(r);
+      if (uidRange) crit = { ...crit, uid: uidRange };
+      let uids = (await c.search(crit, { uid: true })) || [];
+      uids = uids.filter((u) => !result.has(u) || !['move', 'trash', 'junk', 'archive'].includes(result.get(u)));
+      if (!uids.length) continue;
+      const set = uids.join(',');
+      if (r.action === 'read') await c.messageFlagsAdd(set, ['\\Seen'], { uid: true });
+      else if (r.action === 'flag') await c.messageFlagsAdd(set, ['\\Flagged'], { uid: true });
+      else if (dests[r.id] && dests[r.id] !== inbox) await c.messageMove(set, dests[r.id], { uid: true });
+      else continue;
+      uids.forEach((u) => result.set(u, r.action));
+    }
+  });
+  if (result.size) send('mailbox:changed', { path: '*' });
+  return result;
+}
+
+/* ------------------------------------------------------- search & thread */
+async function searchAll(query) {
+  if (!folderCache.length) await listFolders();
+  const paths = folderCache.filter((f) => f.selectable && !['\\Trash', '\\Junk'].includes(f.special)).map((f) => f.path);
+  const all = [];
+  for (const p of paths) {
+    try { all.push(...(await listMessages({ path: p, query: { ...query, scope: undefined }, limit: 100 })).items); }
+    catch (e) { console.error('searchAll', p, e.message); }
+  }
+  all.sort((a, b) => new Date(b.date) - new Date(a.date));
+  return { items: all, hasMore: false, total: all.length };
+}
+async function threadRelated({ messageIds = [], inReplyTo = [], exclude = [] }) {
+  const sent = folderCache.find((f) => f.special === '\\Sent');
+  if (!sent) return [];
+  const terms = [];
+  for (const id of messageIds.filter(Boolean).slice(0, 15)) terms.push({ header: { 'In-Reply-To': id } }, { header: { References: id } });
+  for (const id of inReplyTo.filter(Boolean).slice(0, 15)) terms.push({ header: { 'Message-ID': id } });
+  if (!terms.length) return [];
+  return withMailbox(sent.path, async (c, mb) => {
+    if (!mb.exists) return [];
+    const uids = (await c.search(terms.length === 1 ? terms[0] : { or: terms }, { uid: true })) || [];
+    const ex = new Set(exclude.map(String));
+    const page = uids.filter((u) => !ex.has(sent.path + '|' + u)).slice(-20);
+    return fetchSummaries(c, sent.path, page, mb.uidValidity);
+  });
+}
+
+/* --------------------------------------------------------------- viewer */
+function openViewer({ path: p, uid }) {
+  const w = new BrowserWindow({
+    width: 860, height: 760, frame: false, show: false, icon: ICON,
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1e1e1e' : '#ffffff',
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true }
+  });
+  hardenWebContents(w.webContents);
+  w.loadFile(path.join(__dirname, 'renderer', 'index.html'), { query: { viewer: '1', path: p, uid: String(uid) } });
+  w.once('ready-to-show', () => w.show());
+}
+
+/* ----------------------------------------------------------------- tray */
+let tray = null;
+function createTray() {
+  if (tray) return;
+  try {
+    tray = new Tray(nativeImage.createFromPath(ICON).resize({ width: 16, height: 16 }));
+  } catch (e) { console.error('tray', e); return; }
+  tray.setToolTip('Mail');
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: 'Άνοιγμα Mail', click: () => focusMain() },
+    { label: 'Νέο μήνυμα', click: () => openCompose({ mode: 'new' }) },
+    { label: 'Λήψη νέων μηνυμάτων', click: () => send('mailbox:changed', { path: '*' }) },
+    { type: 'separator' },
+    { label: 'Έξοδος', click: () => { app.isQuitting = true; app.quit(); } }
+  ]));
+  tray.on('click', () => focusMain());
+}
+
+const RISKY_EXT = /\.(exe|com|bat|cmd|msi|msp|scr|pif|lnk|vbs|vbe|js|jse|wsf|wsh|ps1|psm1|hta|cpl|jar|reg|dll|iso|img|vhd|vhdx|appx|msix|application|gadget|scf|url|chm|docm|xlsm|pptm)$/i;
+
 /* ---------------------------------------------------------- compose helpers */
 function fmtAddr(a) { return a.name ? `${a.name} <${a.address}>` : a.address; }
 function fmtAddrHtml(a) { return escapeHtml(a.name ? `${a.name} <${a.address}>` : a.address); }
@@ -824,6 +1089,11 @@ async function buildComposeInit(init) {
     from: { name: a.name, address: a.email }, signature: cfg.settings.signature || ''
   };
   if (init.mode === 'new') return { ...base, to: init.to || '' };
+  if (init.mode === 'restore') {
+    const x = init.data;
+    return { ...base, signature: '', to: x.to, cc: x.cc, bcc: x.bcc, subject: x.subject, html: x.html, attachments: x.attachments || [],
+      inReplyTo: x.inReplyTo, references: x.references, draftRef: x.draftRef, replyRef: x.replyRef, priority: x.priority, receipt: x.receipt, mode: 'draft' };
+  }
   if (init.mode === 'mailto') {
     try {
       const u = new URL(init.url);
@@ -943,7 +1213,12 @@ async function checkNewMail(c) {
       if (m.uid > lastInboxUid) items.push(m);
     }
     for (const m of items) lastInboxUid = Math.max(lastInboxUid, m.uid);
-    const fresh = items.filter((m) => !(m.flags && m.flags.has('\\Seen')));
+    let ruled = new Map();
+    if (items.length) {
+      try { ruled = await applyRules({ uidRange: `${Math.min(...items.map((m) => m.uid))}:${Math.max(...items.map((m) => m.uid))}` }); }
+      catch (e) { console.error('rules', e.message); }
+    }
+    const fresh = items.filter((m) => !(m.flags && m.flags.has('\\Seen')) && (!ruled.has(m.uid) || ruled.get(m.uid) === 'flag'));
     if (cfg.settings.notifications && Notification.isSupported() && fresh.length) {
       if (fresh.length > 3) {
         const n = new Notification({ title: 'Mail', body: `${fresh.length} νέα μηνύματα`, icon: ICON });
@@ -1025,7 +1300,12 @@ handle('account:remove', async () => {
   return true;
 });
 handle('settings:get', () => cfg.settings);
-handle('settings:set', (s) => { cfg.settings = { ...cfg.settings, ...s }; saveConfig(); return cfg.settings; });
+handle('settings:set', (s) => {
+  cfg.settings = { ...cfg.settings, ...s }; saveConfig();
+  if ('startWithWindows' in s && app.isPackaged) app.setLoginItemSettings({ openAtLogin: !!s.startWithWindows, args: ['--hidden'] });
+  if ('runInBackground' in s) { if (s.runInBackground) createTray(); }
+  return cfg.settings;
+});
 handle('status:get', () => status);
 
 handle('folders:list', () => listFolders());
@@ -1064,7 +1344,61 @@ handle('messages:cached', ({ path: p }) => {
   const c = loadCache(p);
   return { items: c.items || [], total: c.total || 0 };
 });
-handle('messages:list', (q) => q.path === '__flagged__' ? listFlagged() : listMessages(q));
+handle('messages:list', (q) => {
+  if (q.query && q.query.scope === 'all') return searchAll(q.query);
+  return q.path === '__flagged__' ? listFlagged() : listMessages(q);
+});
+handle('messages:undoMove', async ({ moves }) => {
+  for (const mv of moves) if (mv.dest && mv.uids.length) await moveMessages({ path: mv.dest, uids: mv.uids, dest: mv.back });
+  return true;
+});
+handle('thread:related', (q) => threadRelated(q));
+handle('viewer:open', (q) => { openViewer(q); return true; });
+handle('rules:apply', async () => { const r = await applyRules(); return r.size; });
+handle('outbox:list', () => publicOutbox());
+handle('outbox:cancel', ({ id, reopen }) => {
+  const o = outbox.find((x) => x.id === id);
+  if (!o || o.sending) return false;
+  outbox = outbox.filter((x) => x.id !== id);
+  saveOutbox(); scheduleOutbox();
+  if (reopen) openCompose({ mode: 'restore', data: o.data }); else cleanupOutboxFiles(o);
+  return true;
+});
+handle('outbox:sendNow', ({ id }) => {
+  const o = outbox.find((x) => x.id === id);
+  if (o) { o.at = Date.now(); o.error = null; saveOutbox(); processOutbox(); }
+  return true;
+});
+handle('message:source', async ({ path: p, uid }) => {
+  const m = await withMailbox(p, (c) => c.fetchOne(String(uid), { uid: true, source: true }, { uid: true }));
+  if (!m) throw new Error('Το μήνυμα δεν βρέθηκε.');
+  const w = new BrowserWindow({ width: 900, height: 700, icon: ICON, title: 'Πηγή μηνύματος', autoHideMenuBar: true,
+    webPreferences: { sandbox: true, javascript: false } });
+  w.loadURL('data:text/plain;charset=utf-8,' + encodeURIComponent(m.source.toString('utf8')));
+  return true;
+});
+handle('message:saveEml', async ({ path: p, uid, subject }) => {
+  const m = await withMailbox(p, (c) => c.fetchOne(String(uid), { uid: true, source: true }, { uid: true }));
+  if (!m) throw new Error('Το μήνυμα δεν βρέθηκε.');
+  const r = await dialog.showSaveDialog(mainWin, { defaultPath: path.join(app.getPath('documents'), safeName(subject || 'μήνυμα').slice(0, 80) + '.eml'), filters: [{ name: 'Email', extensions: ['eml'] }] });
+  if (r.canceled || !r.filePath) return false;
+  fs.writeFileSync(r.filePath, m.source);
+  return true;
+});
+handle('unsubscribe', async ({ http, mailto, oneClick }) => {
+  if (http && oneClick) {
+    const { net } = require('electron');
+    const res = await net.fetch(http, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'List-Unsubscribe=One-Click' });
+    if (res.ok) return 'done';
+  }
+  if (mailto) {
+    const u = new URL(mailto);
+    await sendMessage({ to: decodeURIComponent(u.pathname), subject: u.searchParams.get('subject') || 'unsubscribe', html: escapeHtml(u.searchParams.get('body') || 'unsubscribe') }, null);
+    return 'done';
+  }
+  if (http) { shell.openExternal(http); return 'browser'; }
+  return false;
+});
 handle('message:get', (q) => getMessage(q));
 handle('messages:flags', (q) => setFlags(q));
 handle('messages:move', (q) => moveMessages(q));
@@ -1097,9 +1431,26 @@ function uniquePath(p) {
   const ext = path.extname(p), base = p.slice(0, -ext.length || undefined);
   for (let i = 2; ; i++) { const q = `${base} (${i})${ext}`; if (!fs.existsSync(q)) return q; }
 }
+ipcMain.on('attachment:drag', (e, key) => {
+  const a = attStore.get(key);
+  if (!a) return;
+  const dir = path.join(app.getPath('temp'), 'mail-attachments', crypto.randomBytes(4).toString('hex'));
+  fs.mkdirSync(dir, { recursive: true });
+  const f = path.join(dir, safeName(a.filename));
+  fs.writeFileSync(f, a.content);
+  e.sender.startDrag({ file: f, icon: nativeImage.createFromPath(ICON).resize({ width: 32, height: 32 }) });
+});
 handle('attachment:open', async ({ key }) => {
   const a = attStore.get(key);
   if (!a) throw new Error('Το συνημμένο δεν είναι πλέον διαθέσιμο.');
+  if (RISKY_EXT.test(a.filename)) {
+    const r = await dialog.showMessageBox(mainWin, {
+      type: 'warning', buttons: ['Ακύρωση', 'Άνοιγμα'], defaultId: 0, cancelId: 0,
+      message: `Το «${a.filename}» μπορεί να εκτελέσει κώδικα στον υπολογιστή σας.`,
+      detail: 'Ανοίξτε το μόνο αν το περιμένατε και εμπιστεύεστε τον αποστολέα. Τα εκτελέσιμα συνημμένα είναι συνηθισμένος τρόπος διάδοσης ιών.'
+    });
+    if (r.response !== 1) return false;
+  }
   const dir = path.join(app.getPath('temp'), 'mail-attachments', crypto.randomBytes(4).toString('hex'));
   fs.mkdirSync(dir, { recursive: true });
   const f = path.join(dir, safeName(a.filename));
@@ -1123,6 +1474,13 @@ handle('compose:init', async (_, e) => {
 handle('compose:dirty', (dirty, e) => { const c = composeWins.get(e.sender.id); if (c) c.dirty = !!dirty; return true; });
 handle('compose:send', async (d, e) => {
   const c = composeWins.get(e.sender.id);
+  const delay = Number(cfg.settings.sendDelay) || 0;
+  if (d.sendAt || delay > 0) {
+    const at = d.sendAt ? Number(d.sendAt) : Date.now() + delay * 1000;
+    await queueSend(d, c && c.session, at, d.sendAt ? 'scheduled' : 'delay');
+    if (c) { c.dirty = false; c.forceClose = true; }
+    return { queued: true };
+  }
   const r = await sendMessage(d, c && c.session);
   if (c) { c.dirty = false; c.forceClose = true; }
   send('mailbox:changed', { path: '*' });
@@ -1182,6 +1540,7 @@ handle('win:action', (action, e) => {
 });
 handle('win:badge', ({ count, dataUrl }) => {
   if (!mainWin) return false;
+  if (tray) tray.setToolTip(count > 0 ? `Mail — ${count} μη αναγνωσμένα` : 'Mail');
   if (process.platform === 'win32') {
     if (count > 0 && dataUrl) mainWin.setOverlayIcon(nativeImage.createFromDataURL(dataUrl), `${count} μη αναγνωσμένα`);
     else mainWin.setOverlayIcon(null, '');
@@ -1230,9 +1589,29 @@ handle('update:state', () => updateState);
 
 /* --------------------------------------------------------------- lifecycle */
 app.on('second-instance', () => focusMain());
+app.on('before-quit', (e) => {
+  app.isQuitting = true;
+  const pendingDelay = outbox.filter((o) => o.kind === 'delay' && !o.error);
+  if (pendingDelay.length && !app.flushing) {
+    e.preventDefault();
+    app.flushing = true;
+    pendingDelay.forEach((o) => { o.at = 0; });
+    processOutbox().finally(() => app.quit());
+  }
+});
 app.whenReady().then(() => {
   Menu.setApplicationMenu(null);
+  const ses = session.defaultSession;
+  ses.setPermissionRequestHandler((wc, perm, cb) => cb(['clipboard-sanitized-write', 'notifications'].includes(perm)));
+  ses.setPermissionCheckHandler((wc, perm) => ['clipboard-sanitized-write', 'notifications'].includes(perm));
+  try { if (process.platform !== 'darwin') ses.setSpellCheckerLanguages(['el', 'en-US']); } catch { }
+  app.on('web-contents-created', (_, wc) => {
+    wc.on('will-attach-webview', (ev) => ev.preventDefault());
+  });
   createMainWindow();
+  if (process.argv.includes('--hidden') && cfg.settings.runInBackground) mainWin.once('ready-to-show', () => setImmediate(() => mainWin.hide()));
+  if (cfg.settings.runInBackground) createTray();
+  scheduleOutbox();
   if (cfg.account) startIdle();
   initUpdater();
   mainWin.webContents.on('did-finish-load', () => send('update:status', updateState));
