@@ -393,3 +393,9 @@ body.viewer .content-toolbar { padding-left: 92px; }
 .sync-btn { width: 22px; height: 20px; border: none; background: none; border-radius: 5px; padding: 3px; color: var(--text-2); flex-shrink: 0; }
 .sync-btn:hover { background: var(--btn-hover); }
 .reader-empty .btn { font-size: 13px; }
+
+/* ---- v1.2.4 attachments ---- */
+.att { cursor: pointer; }
+.att .ic .att-thumb { width: 26px; height: 26px; object-fit: cover; border-radius: 4px; display: block; }
+.thread-atts { padding: 4px 24px 6px; }
+.thread-atts .att { max-width: 300px; }

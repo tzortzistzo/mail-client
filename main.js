@@ -1894,8 +1894,59 @@ handle('messages:delete', (q) => deleteMessages(q));
 handle('messages:archive', (q) => archiveMessages(q));
 handle('messages:junk', (q) => junkMessages(q));
 
+// Attachments are kept in memory after a message is parsed; if one was evicted, parse the message again.
+async function ensureAttachment(key) {
+  let a = attStore.get(key);
+  if (a) return a;
+  const m = /^(.*)\|(\d+)\|(\d+)$/.exec(key);
+  if (!m) return null;
+  parsedCache.delete(m[1] + '|' + m[2]);
+  await getMessage({ path: m[1], uid: Number(m[2]), markSeen: false });
+  return attStore.get(key) || null;
+}
+const NOT_AVAILABLE = 'Το συνημμένο δεν βρέθηκε (ίσως το μήνυμα διαγράφηκε).';
+function tempAttachmentFile(a) {
+  const dir = path.join(app.getPath('temp'), 'mail-attachments', crypto.randomBytes(4).toString('hex'));
+  fs.mkdirSync(dir, { recursive: true });
+  const f = path.join(dir, safeName(a.filename));
+  fs.writeFileSync(f, a.content);
+  return f;
+}
+async function confirmRisky(a) {
+  if (!RISKY_EXT.test(a.filename)) return true;
+  const r = await dialog.showMessageBox(mainWin, {
+    type: 'warning', buttons: ['Ακύρωση', 'Άνοιγμα'], defaultId: 0, cancelId: 0,
+    message: `Το «${a.filename}» μπορεί να εκτελέσει κώδικα στον υπολογιστή σας.`,
+    detail: 'Ανοίξτε το μόνο αν το περιμένατε και εμπιστεύεστε τον αποστολέα. Τα εκτελέσιμα συνημμένα είναι συνηθισμένος τρόπος διάδοσης ιών.'
+  });
+  return r.response === 1;
+}
+const PREVIEWABLE = /^(application\/pdf|image\/(png|jpe?g|gif|webp|bmp|svg\+xml)|text\/plain)$/i;
+handle('attachment:preview', async ({ key }) => {
+  const a = await ensureAttachment(key);
+  if (!a) throw new Error(NOT_AVAILABLE);
+  const type = String(a.contentType || '').toLowerCase();
+  const isPdf = type === 'application/pdf' || /\.pdf$/i.test(a.filename);
+  if (!PREVIEWABLE.test(type) && !isPdf && !/\.(png|jpe?g|gif|webp|txt)$/i.test(a.filename)) {
+    if (!(await confirmRisky(a))) return false;
+    const err = await shell.openPath(tempAttachmentFile(a));
+    if (err) throw new Error(err);
+    return true;
+  }
+  const f = tempAttachmentFile(a);
+  const w = new BrowserWindow({
+    width: 900, height: 1000, icon: ICON, title: a.filename, autoHideMenuBar: true,
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1e1e1e' : '#ffffff',
+    webPreferences: { plugins: true, sandbox: true, javascript: isPdf, contextIsolation: true, nodeIntegration: false }
+  });
+  w.webContents.setWindowOpenHandler(({ url }) => { openExternalSafe(url); return { action: 'deny' }; });
+  w.webContents.on('will-navigate', (e, url) => { if (!url.startsWith('file://') && !url.startsWith('chrome-extension://')) { e.preventDefault(); openExternalSafe(url); } });
+  w.on('page-title-updated', (e) => e.preventDefault());
+  await w.loadURL(require('url').pathToFileURL(f).href);
+  return true;
+});
 handle('attachment:save', async ({ key }) => {
-  const a = attStore.get(key);
+  const a = await ensureAttachment(key);
   if (!a) throw new Error('Το συνημμένο δεν είναι πλέον διαθέσιμο. Ανοίξτε ξανά το μήνυμα.');
   const r = await dialog.showSaveDialog(mainWin, { defaultPath: path.join(app.getPath('downloads'), a.filename) });
   if (r.canceled || !r.filePath) return false;
@@ -1907,7 +1958,7 @@ handle('attachment:saveAll', async ({ keys }) => {
   const r = await dialog.showOpenDialog(mainWin, { properties: ['openDirectory', 'createDirectory'], defaultPath: app.getPath('downloads') });
   if (r.canceled || !r.filePaths[0]) return false;
   for (const k of keys) {
-    const a = attStore.get(k);
+    const a = await ensureAttachment(k).catch(() => null);
     if (a) fs.writeFileSync(uniquePath(path.join(r.filePaths[0], safeName(a.filename))), a.content);
   }
   shell.openPath(r.filePaths[0]);
@@ -1929,7 +1980,7 @@ ipcMain.on('attachment:drag', (e, key) => {
   e.sender.startDrag({ file: f, icon: nativeImage.createFromPath(ICON).resize({ width: 32, height: 32 }) });
 });
 handle('attachment:open', async ({ key }) => {
-  const a = attStore.get(key);
+  const a = await ensureAttachment(key);
   if (!a) throw new Error('Το συνημμένο δεν είναι πλέον διαθέσιμο.');
   if (RISKY_EXT.test(a.filename)) {
     const r = await dialog.showMessageBox(mainWin, {

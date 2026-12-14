@@ -37,6 +37,7 @@ window.ICONS = {
   clock: P('<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>'),
   pause: `<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6.5" y="5" width="4" height="14" rx="1.2"/><rect x="13.5" y="5" width="4" height="14" rx="1.2"/></svg>`,
   play: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7.5 5.2v13.6a1 1 0 0 0 1.5.86l11-6.8a1 1 0 0 0 0-1.72l-11-6.8a1 1 0 0 0-1.5.86Z"/></svg>`,
+  pdf: `<svg viewBox="0 0 24 24"><path d="M14 3.5H7.2A1.7 1.7 0 0 0 5.5 5.2v13.6a1.7 1.7 0 0 0 1.7 1.7h9.6a1.7 1.7 0 0 0 1.7-1.7V8Z" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M14 3.5V8h4.5" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="3" y="12" width="12" height="6" rx="1.2" fill="#e5352b"/><text x="9" y="16.6" font-size="4.6" font-family="Arial" font-weight="700" fill="#fff" text-anchor="middle">PDF</text></svg>`,
   close: P('<path d="M6 6l12 12M18 6 6 18"/>'),
   person: P('<circle cx="12" cy="8.5" r="3.8"/><path d="M4.5 20a7.5 7.5 0 0 1 15 0"/>'),
   plus: P('<path d="M12 5v14M5 12h14"/>'),

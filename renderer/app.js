@@ -505,6 +505,18 @@ const showRow = debounce(async (r, quiet) => {
       head.className = 'thread-head';
       head.innerHTML = `<div class="t-subj">${esc(normSubjDisplay(r.latest.subject))}</div><div class="t-count">${plural(entries.length, 'μήνυμα', 'μηνύματα')}</div>`;
       reader.appendChild(head);
+      const all = [];
+      for (const e of entries) for (const a of e.msg.attachments) all.push({ a, who: e.mine ? 'Εγώ' : displayName(e.msg.from[0]), when: listDate(e.msg.date) });
+      if (all.length) {
+        const box = document.createElement('div');
+        box.className = 'attachments thread-atts';
+        box.innerHTML = `<div class="att-summary">Συνημμένα της συζήτησης: ${plural(all.length, 'αρχείο', 'αρχεία')}${all.length > 1 ? ' <button data-saveall-thread>Αποθήκευση όλων</button>' : ''}</div>` +
+          all.map((x) => attChip(x.a, `${x.who}, ${x.when}`)).join('');
+        reader.appendChild(box);
+        wireAttachments(box);
+        const sa = $('[data-saveall-thread]', box);
+        if (sa) sa.onclick = () => safe(() => api.invoke('attachment:saveAll', { keys: all.map((x) => x.a.key) }));
+      }
     }
     entries.forEach((e, i) => {
       const card = document.createElement('div');
@@ -600,11 +612,9 @@ function renderCard(card, msg, sum, opts = {}) {
     ${authFail || spoof ? `<div class="banner danger"><span class="b-ic">${ICONS.warn}</span><span style="flex:1">${authFail ? 'Προσοχή: Η ταυτότητα του αποστολέα δεν επαληθεύτηκε (απέτυχε ο έλεγχος SPF/DKIM/DMARC). Το μήνυμα μπορεί να είναι πλαστό, μην ανοίγετε συνδέσμους ή συνημμένα.' : 'Προσοχή: Το εμφανιζόμενο όνομα περιέχει διαφορετική διεύθυνση email από τον πραγματικό αποστολέα.'}</span></div>` : ''}
     ${remote && !allow ? `<div class="banner"><span style="flex:1">Το απομακρυσμένο περιεχόμενο αυτού του μηνύματος έχει αποκλειστεί για την προστασία του απορρήτου σας.</span><button data-a="loadremote">Φόρτωση περιεχομένου</button><button data-a="alwaysremote">Πάντα από αυτόν τον αποστολέα</button></div>` : ''}
     ${msg.unsub ? `<div class="banner"><span style="flex:1">Αυτό το μήνυμα προέρχεται από λίστα αλληλογραφίας.</span><button data-a="unsub">Απεγγραφή</button></div>` : ''}
-    ${files.length ? `<div class="attachments">
+    ${att.length ? `<div class="attachments">
         <div class="att-summary">${plural(att.length, 'συνημμένο', 'συνημμένα')}, ${fmtSize(att.reduce((s, a) => s + a.size, 0))}${att.length > 1 ? ' <button data-a="saveall">Αποθήκευση όλων</button>' : ''}</div>
-        ${files.map((a) => `<div class="att ${a.risky ? 'risky' : ''}" data-att="${esc(a.key)}" draggable="true" title="${a.risky ? 'Προσοχή: εκτελέσιμο αρχείο. ' : ''}Διπλό κλικ για άνοιγμα, σύρετε για αποθήκευση">
-            <span class="ic">${a.risky ? ICONS.warn : ICONS.doc}</span><div class="meta"><div class="fn">${esc(a.filename)}</div><div class="sz">${fmtSize(a.size)}</div></div>
-            <button class="dl" data-save="${esc(a.key)}" title="Αποθήκευση">${ICONS.download}</button></div>`).join('')}
+        ${att.map(attChip).join('')}
       </div>` : ''}
     <div class="msg-body"><iframe sandbox="allow-same-origin" referrerpolicy="no-referrer"></iframe></div>
     ${images.length ? `<div class="att-images">${images.map((a) => `<figure data-att="${esc(a.key)}" draggable="true"><img src="${a.thumb}" alt=""><figcaption>${esc(a.filename)} · ${fmtSize(a.size)} <button data-save="${esc(a.key)}">Αποθήκευση</button></figcaption></figure>`).join('')}</div>` : ''}
@@ -629,16 +639,7 @@ function renderCard(card, msg, sum, opts = {}) {
   };
   $$('[data-a]', card).forEach((b) => b.onclick = (e) => { e.stopPropagation(); act(b.dataset.a, b); });
   $$('[data-save]', card).forEach((b) => b.onclick = (e) => { e.stopPropagation(); safe(() => api.invoke('attachment:save', { key: b.dataset.save })); });
-  $$('[data-att]', card).forEach((el) => {
-    el.ondblclick = () => safe(() => api.invoke('attachment:open', { key: el.dataset.att }));
-    el.ondragstart = (e) => { e.preventDefault(); api.dragAttachment(el.dataset.att); };
-    el.oncontextmenu = async (e) => {
-      e.preventDefault();
-      const r = await api.invoke('menu:popup', [{ id: 'open', label: 'Άνοιγμα' }, { id: 'save', label: 'Αποθήκευση ως…' }]);
-      if (r === 'open') safe(() => api.invoke('attachment:open', { key: el.dataset.att }));
-      if (r === 'save') safe(() => api.invoke('attachment:save', { key: el.dataset.att }));
-    };
-  });
+  wireAttachments(card);
   $$('.addr-chip', card).forEach((el) => el.onclick = async (e) => {
     e.stopPropagation();
     const r = await api.invoke('menu:popup', [
@@ -657,6 +658,38 @@ function renderCard(card, msg, sum, opts = {}) {
     if (!opts.thread || e.target.closest('button, .addr-chip')) return;
     card.classList.toggle('collapsed');
     if (!card.classList.contains('collapsed')) wireFrame(frame);
+  });
+}
+
+function attIcon(a) {
+  if (a.risky) return ICONS.warn;
+  if (a.thumb) return `<img class="att-thumb" src="${a.thumb}" alt="">`;
+  if (/pdf/i.test(a.contentType || '') || /\.pdf$/i.test(a.filename)) return ICONS.pdf;
+  return ICONS.doc;
+}
+function attChip(a, extra) {
+  return `<div class="att ${a.risky ? 'risky' : ''}" data-att="${esc(a.key)}" draggable="true" title="${a.risky ? 'Προσοχή: εκτελέσιμο αρχείο. ' : ''}Κλικ για προβολή · διπλό κλικ για άνοιγμα με την προεπιλεγμένη εφαρμογή · σύρετε για αποθήκευση">
+    <span class="ic">${attIcon(a)}</span><div class="meta"><div class="fn">${esc(a.filename)}</div><div class="sz">${fmtSize(a.size)}${extra ? ' · ' + esc(extra) : ''}</div></div>
+    <button class="dl" data-save="${esc(a.key)}" title="Αποθήκευση">${ICONS.download}</button></div>`;
+}
+function wireAttachments(root) {
+  $$('[data-save]', root).forEach((b) => b.onclick = (e) => { e.stopPropagation(); safe(() => api.invoke('attachment:save', { key: b.dataset.save })); });
+  $$('[data-att]', root).forEach((el) => {
+    let clickTimer = null;
+    el.onclick = (e) => {
+      if (e.target.closest('[data-save]')) return;
+      clearTimeout(clickTimer);
+      clickTimer = setTimeout(() => safe(() => api.invoke('attachment:preview', { key: el.dataset.att })), 250);
+    };
+    el.ondblclick = () => { clearTimeout(clickTimer); safe(() => api.invoke('attachment:open', { key: el.dataset.att })); };
+    el.ondragstart = (e) => { e.preventDefault(); api.dragAttachment(el.dataset.att); };
+    el.oncontextmenu = async (e) => {
+      e.preventDefault();
+      const r = await api.invoke('menu:popup', [{ id: 'preview', label: 'Προβολή' }, { id: 'open', label: 'Άνοιγμα με την προεπιλεγμένη εφαρμογή' }, { id: 'save', label: 'Αποθήκευση ως…' }]);
+      if (r === 'preview') safe(() => api.invoke('attachment:preview', { key: el.dataset.att }));
+      if (r === 'open') safe(() => api.invoke('attachment:open', { key: el.dataset.att }));
+      if (r === 'save') safe(() => api.invoke('attachment:save', { key: el.dataset.att }));
+    };
   });
 }
 
