@@ -12,11 +12,10 @@ Electron app (Windows) με εμφάνιση Apple Mail, IMAP/SMTP (προεπι
 
 1. Αύξησε το `version` στο `package.json` (π.χ. 1.0.3 → 1.0.4).
 2. Ενημέρωσε το `CHANGELOG.md`.
-3. `git commit`, μετά `git tag vX.Y.Z` (ίδιο με το version) και `git push origin main --tags`.
-4. Το workflow `.github/workflows/release.yml` χτίζει σε Windows και δημοσιεύει το Release (`Mail-Setup-X.Y.Z.exe` + `latest.yml`).
+3. `git commit` και `git push origin main` (χωρίς tag: το tag `vX.Y.Z` το δημιουργεί το Release).
+4. Το workflow `.github/workflows/release.yml` βλέπει ότι δεν υπάρχει Release για αυτή την έκδοση, χτίζει σε Windows και δημοσιεύει το Release (`Mail-Setup-X.Y.Z.exe` + `latest.yml`). Αν δεν αλλάξει το version, το push δεν βγάζει νέα έκδοση.
 5. Η εφαρμογή το βρίσκει μόνη της στην εκκίνηση / κάθε 4 ώρες ή από Ρυθμίσεις → Ενημερώσεις → «Έλεγχος για ενημερώσεις».
 
-Το tag πρέπει να ταιριάζει με το version, αλλιώς το electron-builder δεν ανεβάζει τα αρχεία στο σωστό release.
 
 ## Τοπική εκτέλεση
 `npm install` και μετά `npm start`. Για build χωρίς δημοσίευση στα Windows: `npm run dist`.
