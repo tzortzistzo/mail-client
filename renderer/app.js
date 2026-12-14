@@ -1591,6 +1591,7 @@ async function renderUpdatesTab(pb) {
   else if (u.state === 'available') state = `Βρέθηκε η έκδοση ${esc(u.version)}. Γίνεται λήψη…`;
   else if (u.state === 'downloading') state = `Λήψη έκδοσης ${esc(u.version || '')}: ${Math.round(u.percent || 0)}%`;
   else if (u.state === 'ready') state = `Η έκδοση ${esc(u.version)} είναι έτοιμη για εγκατάσταση.`;
+  else if (u.state === 'installing') state = `${ICONS.spinner} Εγκατάσταση… Η εφαρμογή θα κλείσει και θα ανοίξει ξανά.`;
   else if (u.state === 'error') state = `<span style="color:var(--danger)">${esc(u.error)}</span>`;
   else if (u.state === 'dev') state = 'Οι ενημερώσεις λειτουργούν μόνο στην εγκατεστημένη έκδοση.';
   pb.innerHTML = `<div class="form-grid">
@@ -1600,12 +1601,15 @@ async function renderUpdatesTab(pb) {
       ${u.state === 'ready' ? '<button class="btn primary" id="u-install">Επανεκκίνηση και εγκατάσταση</button>' : '<button class="btn" id="u-check">Έλεγχος για ενημερώσεις</button>'}
     </div>
     ${u.state === 'downloading' ? `<label></label><div class="progress"><div style="width:${u.percent || 0}%"></div></div>` : ''}
+    <label></label><div class="hint">Αν η αυτόματη εγκατάσταση δεν ολοκληρωθεί, <a href="#" id="u-manual">κατεβάστε τη νέα έκδοση χειροκίνητα</a> και τρέξτε την. Οι ρυθμίσεις και ο λογαριασμός διατηρούνται.</div>
     <label></label><div class="hint">Η εφαρμογή ελέγχει αυτόματα για νέα έκδοση κατά την εκκίνηση και κάθε 4 ώρες. Κατεβαίνουν μόνο οι αλλαγές και η εγκατάσταση γίνεται αθόρυβα: η εφαρμογή κλείνει και ξανανοίγει μόνη της σε λίγα δευτερόλεπτα. Ρυθμίσεις, λογαριασμός και μηνύματα διατηρούνται.</div>
   </div>`;
   const c = $('#u-check', pb);
   if (c) c.onclick = () => api.invoke('update:check').catch((e) => toast(e.message));
   const i = $('#u-install', pb);
-  if (i) i.onclick = () => api.invoke('update:install');
+  if (i) i.onclick = () => { i.disabled = true; api.invoke('update:install').catch((e) => toast(e.message)); };
+  const man = $('#u-manual', pb);
+  if (man) man.onclick = (e) => { e.preventDefault(); api.invoke('update:manual'); };
 }
 
 function renderSync(st) {
@@ -1641,7 +1645,7 @@ function renderUpdate(u) {
   if (!slot) return;
   if (u.state === 'ready') {
     slot.innerHTML = `<div class="update-pill"><b>Νέα έκδοση ${esc(u.version)}</b>Είναι έτοιμη για εγκατάσταση.<br><button id="upd-now">Επανεκκίνηση τώρα</button></div>`;
-    $('#upd-now').onclick = () => api.invoke('update:install');
+    $('#upd-now').onclick = (e) => { e.target.disabled = true; e.target.textContent = 'Εγκατάσταση…'; api.invoke('update:install').catch((er) => toast(er.message)); };
   } else if (u.state === 'downloading') {
     slot.innerHTML = `<div class="update-pill"><b>Λήψη ενημέρωσης ${esc(u.version || '')}</b><div class="progress"><div style="width:${u.percent || 0}%"></div></div></div>`;
   } else slot.innerHTML = '';

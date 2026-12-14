@@ -2099,6 +2099,7 @@ function initUpdater() {
   try {
     updater = require('electron-updater').autoUpdater;
   } catch (e) { console.error('updater', e); return; }
+  updater.logger = log;
   updater.autoDownload = true;
   updater.autoInstallOnAppQuit = true;
   updater.on('checking-for-update', () => setUpdate({ state: 'checking' }));
@@ -2113,7 +2114,7 @@ function initUpdater() {
       n.show();
     }
   });
-  updater.on('error', (err) => setUpdate({ state: 'error', error: 'Αποτυχία ελέγχου ενημερώσεων: ' + ((err && err.message) || err).toString().split('\n')[0] }));
+  updater.on('error', (err) => { log.error('updater', err); setUpdate({ state: 'error', error: 'Αποτυχία ενημέρωσης: ' + ((err && err.message) || err).toString().split('\n')[0] }); });
   setTimeout(() => updater.checkForUpdates().catch(() => { }), 8000);
   setInterval(() => updater.checkForUpdates().catch(() => { }), 4 * 60 * 60 * 1000);
 }
@@ -2125,11 +2126,26 @@ handle('update:check', async () => {
 });
 // Silent install: no installer wizard, the app closes, updates in the background and reopens by itself.
 function installUpdate() {
-  if (!updater) return;
+  if (!updater) return false;
+  log.info('installUpdate requested', updateState);
+  setUpdate({ ...updateState, state: 'installing' });
   app.isQuitting = true;
-  setImmediate(() => updater.quitAndInstall(true, true));
+  // nothing may veto the quit: no hide-to-tray, no "save draft?" prompts, no open connections
+  for (const c of composeWins.values()) { c.dirty = false; c.forceClose = true; }
+  for (const w of BrowserWindow.getAllWindows()) w.removeAllListeners('close');
+  try { stopIdle(); stopSync(); closeAllConns(); } catch { }
+  if (tray) { try { tray.destroy(); } catch { } tray = null; }
+  updater.quitAndInstallCalled = false; // allow a retry if an earlier attempt was blocked
+  setTimeout(() => {
+    try { updater.quitAndInstall(true, true); }
+    catch (e) { log.error('quitAndInstall', e); }
+    // safety net: if the app is still alive, exit so the installer can replace the files
+    setTimeout(() => { log.warn('app still running after quitAndInstall, forcing exit'); app.exit(0); }, 5000);
+  }, 300);
+  return true;
 }
-handle('update:install', () => { installUpdate(); return true; });
+handle('update:install', () => installUpdate());
+handle('update:manual', () => { shell.openExternal('https://github.com/tzortzistzo/mail-client/releases/latest'); return true; });
 handle('update:state', () => updateState);
 
 /* --------------------------------------------------------------- lifecycle */
