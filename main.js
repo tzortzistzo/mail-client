@@ -47,7 +47,7 @@ const DEFAULT_SETTINGS = {
   runInBackground: true,
   startWithWindows: false,
   showAuthWarnings: true,
-  offlineScope: 'all',
+  offlineScope: 'smart',
   offlineSkipTrash: true,
   rules: []
 };
@@ -61,6 +61,7 @@ function writeJSON(file, data) {
 }
 let cfg = readJSON(CONFIG_FILE, {});
 cfg.settings = { ...DEFAULT_SETTINGS, ...(cfg.settings || {}) };
+if ((cfg.settingsVersion || 1) < 2) { if (cfg.settings.offlineScope === 'all') cfg.settings.offlineScope = 'smart'; cfg.settingsVersion = 2; }
 function saveConfig() { writeJSON(CONFIG_FILE, cfg); }
 
 function encryptPassword(pw) {
@@ -623,11 +624,15 @@ async function fetchSummaries(c, mbPath, uids, uidValidity) {
   const cache = cacheFor(mbPath, uidValidity);
   const known = uids.filter((u) => cache.summaries[u]);
   const unknown = uids.filter((u) => !cache.summaries[u]);
+  const gone = new Set();
   if (known.length) {
+    const back = new Set();
     for await (const m of c.fetch(uidRanges(known), { uid: true, flags: true }, { uid: true })) {
+      back.add(m.uid);
       const sum = cache.summaries[m.uid];
       if (sum && m.flags) applyFlags(sum, m.flags);
     }
+    for (const u of known) if (!back.has(u)) { gone.add(u); delete cache.summaries[u]; }
   }
   if (unknown.length) {
     const raw = [];
@@ -667,7 +672,7 @@ async function fetchSummaries(c, mbPath, uids, uidValidity) {
     }
   }
   saveCache(mbPath);
-  return uids.map((u) => cache.summaries[u]).filter(Boolean).sort((a, b) => b.uid - a.uid);
+  return uids.filter((u) => !gone.has(u)).map((u) => cache.summaries[u]).filter(Boolean).sort((a, b) => b.uid - a.uid);
 }
 
 function buildSearch(q, withBody) {
@@ -682,33 +687,54 @@ function buildSearch(q, withBody) {
   return crit;
 }
 
+async function uidsBySeq(c, from, to) {
+  if (to < from || to < 1) return [];
+  const out = [];
+  for await (const m of c.fetch(`${Math.max(1, from)}:${to}`, { uid: true })) out.push(m.uid);
+  return out;
+}
+
 async function listMessages({ path: mbPath, beforeUid, limit = 60, query }) {
   if (beforeUid === 1) return { items: [], hasMore: false, total: 0 };
   return withMailbox(mbPath, async (c, mb) => {
-    let uids;
+    let uids, hasMore, total;
     if (query && query.text) {
       const idx = loadIndex(mbPath, String(mb.uidValidity));
       cacheFor(mbPath, mb.uidValidity);
-      const existing = new Set(mb.exists ? ((await c.search({ all: true }, { uid: true })) || []) : []);
-      const local = searchLocal(mbPath, query.text).filter((u) => existing.has(u));
+      const local = searchLocal(mbPath, query.text);
       let server = [];
       if (!idx.complete && !query.localOnly) {
-        // not everything is downloaded yet: also ask the server (exact words only)
+        // messages not stored locally: also ask the server (exact words)
         try { server = (await withTimeout(c.search(buildSearch({ text: query.text }, true), { uid: true }), 20000, 'timeout')) || []; }
         catch (e) { console.error('server search', e.message); }
       }
-      uids = [...new Set([...local, ...server])];
-    } else {
-      let crit = query ? buildSearch(query, false) : { all: true };
+      uids = [...new Set([...local, ...server])].sort((a, b) => a - b);
+      uids = uids.slice(-Math.max(limit, 300));
+      total = uids.length; hasMore = false;
+    } else if (query) {
+      let crit = buildSearch(query, false);
       if (beforeUid) crit = { ...crit, uid: `1:${Math.max(1, beforeUid - 1)}` };
-      uids = mb.exists ? (await c.search(crit, { uid: true })) || [] : [];
+      const all = mb.exists ? ((await c.search(crit, { uid: true })) || []).sort((a, b) => a - b) : [];
+      uids = all.slice(-limit); hasMore = all.length > limit; total = all.length;
+    } else {
+      // newest messages by sequence number: no need to ask the server for the whole list
+      let end = mb.exists;
+      if (beforeUid) {
+        const seqs = (await c.search({ uid: String(beforeUid) })) || [];
+        if (seqs.length) end = seqs[0] - 1;
+        else {
+          const lower = (await c.search({ uid: `1:${beforeUid - 1}` })) || [];
+          end = lower.length ? Math.max(...lower) : 0;
+        }
+      }
+      uids = await uidsBySeq(c, end - limit + 1, end);
+      hasMore = end - limit > 0; total = mb.exists;
     }
-    uids = uids.filter((u) => !beforeUid || u < beforeUid).sort((a, b) => a - b);
-    const page = uids.slice(-(query && query.text ? Math.max(limit, 300) : limit));
-    let items = await fetchSummaries(c, mbPath, page, mb.uidValidity);
+    let items = await fetchSummaries(c, mbPath, uids, mb.uidValidity);
     if (query && query.text) {
       if (query.unseen) items = items.filter((m) => !m.seen);
       if (query.flagged) items = items.filter((m) => m.flagged);
+      total = items.length;
     }
     if (!beforeUid && !query) {
       const cache = loadCache(mbPath);
@@ -717,7 +743,7 @@ async function listMessages({ path: mbPath, beforeUid, limit = 60, query }) {
       saveCache(mbPath);
       folderStatus[mbPath] = { ...(folderStatus[mbPath] || {}), messages: mb.exists };
     }
-    return { items, hasMore: !(query && query.text) && uids.length > page.length, total: query ? uids.length : mb.exists, uidValidity: String(mb.uidValidity) };
+    return { items, hasMore, total, uidValidity: String(mb.uidValidity) };
   });
 }
 
@@ -980,25 +1006,31 @@ function compileRaw(mail, keepBcc) {
 async function sendMessage(d, session) {
   const mail = buildMail(d, session);
   const tr = smtpTransport();
-  await tr.sendMail(mail);
-  tr.close();
-  const tasks = [];
-  if (cfg.settings.saveSentCopy) {
-    tasks.push((async () => {
-      const raw = await compileRaw(mail, true);
-      const sent = await specialFolder('\\Sent', 'Sent');
-      await withImap((c) => c.append(sent, raw, ['\\Seen']));
-    })());
-  }
-  if (d.draftRef) tasks.push(withMailbox(d.draftRef.path, (c) => c.messageDelete(String(d.draftRef.uid), { uid: true })).catch(() => { }));
-  if (d.replyRef) {
-    const flag = d.replyRef.kind === 'forward' ? '$Forwarded' : '\\Answered';
-    tasks.push(setFlags({ path: d.replyRef.path, uids: [d.replyRef.uid], add: [flag] }).catch(() => { }));
-  }
-  const results = await Promise.allSettled(tasks);
+  try { await tr.sendMail(mail); } finally { tr.close(); }
   addContacts(nodemailer_parseAll([d.to, d.cc, d.bcc]));
-  const failed = results.find((r) => r.status === 'rejected');
-  return { ok: true, warning: failed ? 'Το μήνυμα στάλθηκε, αλλά δεν αποθηκεύτηκε αντίγραφο στα Σταλμένα.' : null };
+  // Housekeeping runs in the background so "sent" is reported the moment the server accepted the mail.
+  (async () => {
+    const tasks = [];
+    if (cfg.settings.saveSentCopy) {
+      tasks.push((async () => {
+        const raw = await compileRaw(mail, true);
+        const sent = await specialFolder('\\Sent', 'Sent');
+        await bodyConn.run((c) => c.append(sent, raw, ['\\Seen']));
+      })());
+    }
+    if (d.draftRef) tasks.push(bodyConn.withBox(d.draftRef.path, (c) => c.messageDelete(String(d.draftRef.uid), { uid: true })).catch(() => { }));
+    if (d.replyRef) {
+      const flag = d.replyRef.kind === 'forward' ? '$Forwarded' : '\\Answered';
+      tasks.push(bodyConn.withBox(d.replyRef.path, (c) => c.messageFlagsAdd(String(d.replyRef.uid), [flag], { uid: true })).catch(() => { }));
+    }
+    const results = await Promise.allSettled(tasks);
+    if (results.some((r) => r.status === 'rejected')) {
+      console.error('post-send', results.filter((r) => r.status === 'rejected').map((r) => r.reason && r.reason.message));
+      send('send:warning', { warning: 'Το μήνυμα στάλθηκε, αλλά δεν αποθηκεύτηκε αντίγραφο στα Σταλμένα.' });
+    }
+    send('mailbox:changed', { path: '*' });
+  })();
+  return { ok: true, warning: null };
 }
 
 function nodemailer_parseAll(list) {
@@ -1146,14 +1178,16 @@ async function runSync() {
     if (!folderCache.length) await listFolders();
     sync.error = null;
     if (scope === 'none' || sync.paused) { await refreshAllStatuses(syncConn); return; }
-    const since = scope === 'all' ? null : new Date(Date.now() - Number(scope) * 86400000);
-    const folders = syncFolders();
+    const smart = scope === 'smart';
+    const since = scope === 'all' || smart ? null : new Date(Date.now() - Number(scope) * 86400000);
+    const folders = smart ? syncFolders().filter((f) => ['\\Inbox', '\\Sent', '\\Drafts'].includes(f.special)) : syncFolders();
+    const smartLimit = (f) => (f.special === '\\Inbox' ? 150 : 40);
     // quick estimate from known folder sizes so the bar can show "remaining" right away
     const est = new Map();
     for (const f of folders) {
       const st = folderStatus[f.path];
       const idx = loadIndex(f.path);
-      est.set(f.path, st && !since ? Math.max(0, (st.messages || 0) - Object.keys(idx.docs).length) : 0);
+      est.set(f.path, smart ? 0 : (st && !since ? Math.max(0, (st.messages || 0) - Object.keys(idx.docs).length) : 0));
     }
     sync.done = 0; sync.total = [...est.values()].reduce((a, b) => a + b, 0);
     sync.state = 'downloading'; sync.folder = folders[0] ? folders[0].name : ''; emitSync(true);
@@ -1163,7 +1197,9 @@ async function runSync() {
       let r;
       try {
         r = await syncConn.withBox(f.path, async (c, mb) => {
-          const uids = mb.exists ? ((await c.search(since ? { since } : { all: true }, { uid: true })) || []) : [];
+          let uids;
+          if (smart) uids = await uidsBySeq(c, mb.exists - smartLimit(f) + 1, mb.exists);
+          else uids = mb.exists ? ((await c.search(since ? { since } : { all: true }, { uid: true })) || []) : [];
           return { uids, uidv: String(mb.uidValidity), exists: mb.exists };
         }, { readOnly: true });
       } catch (e) { console.error('sync plan', f.path, e.message); sync.total -= est.get(f.path); continue; }
@@ -1171,13 +1207,13 @@ async function runSync() {
       const idx = loadIndex(f.path, r.uidv);
       const onServer = new Set(r.uids);
       let pruned = false;
-      if (!since) for (const k of Object.keys(idx.docs)) {
+      if (!since && !smart) for (const k of Object.keys(idx.docs)) {
         if (!onServer.has(Number(k))) { delete idx.docs[k]; pruned = true; fs.promises.unlink(bodyFile(f.path, r.uidv, k)).catch(() => { }); }
       }
       const missing = r.uids.filter((u) => !idx.docs[u]).sort((a, b) => b - a);
       sync.total += missing.length - est.get(f.path);
       emitSync();
-      if (!missing.length) { idx.complete = !since; saveIndex(f.path, pruned); continue; }
+      if (!missing.length) { idx.complete = !since && !smart; saveIndex(f.path, pruned); continue; }
       const cache = cacheFor(f.path, r.uidv);
       for (let i = 0; i < missing.length; i += 12) {
         if (syncStop || sync.paused) { saveIndex(f.path, true); return; }
@@ -1220,7 +1256,7 @@ async function runSync() {
         saveIndex(f.path); saveCache(f.path);
         await sleep(40);
       }
-      idx.complete = !since;
+      idx.complete = !since && !smart;
       saveIndex(f.path, true);
     }
     sync.state = 'checking'; sync.folder = ''; emitSync(true);
@@ -1406,17 +1442,27 @@ async function searchAll(query) {
 async function threadRelated({ messageIds = [], inReplyTo = [], exclude = [] }) {
   const sent = folderCache.find((f) => f.special === '\\Sent');
   if (!sent) return [];
+  const ids = new Set(messageIds.filter(Boolean));
+  const parents = new Set(inReplyTo.filter(Boolean));
+  const ex = new Set(exclude.map(String));
+  // 1) instant: look in what we already know about the Sent folder
+  const cache = loadCache(sent.path);
+  const local = Object.values(cache.summaries).filter((m) => !ex.has(sent.path + '|' + m.uid) &&
+    ((m.inReplyTo && ids.has(m.inReplyTo)) || (m.messageId && parents.has(m.messageId))));
+  if (local.length) return local.slice(-20);
+  // 2) otherwise a quick server lookup on the background connection (never blocks the reader)
   const terms = [];
-  for (const id of messageIds.filter(Boolean).slice(0, 15)) terms.push({ header: { 'In-Reply-To': id } }, { header: { References: id } });
-  for (const id of inReplyTo.filter(Boolean).slice(0, 15)) terms.push({ header: { 'Message-ID': id } });
+  for (const id of [...ids].slice(0, 8)) terms.push({ header: { 'In-Reply-To': id } });
+  for (const id of [...parents].slice(0, 8)) terms.push({ header: { 'Message-ID': id } });
   if (!terms.length) return [];
-  return withMailbox(sent.path, async (c, mb) => {
-    if (!mb.exists) return [];
-    const uids = (await c.search(terms.length === 1 ? terms[0] : { or: terms }, { uid: true })) || [];
-    const ex = new Set(exclude.map(String));
-    const page = uids.filter((u) => !ex.has(sent.path + '|' + u)).slice(-20);
-    return fetchSummaries(c, sent.path, page, mb.uidValidity);
-  });
+  try {
+    return await withTimeout(syncConn.withBox(sent.path, async (c, mb) => {
+      if (!mb.exists) return [];
+      const uids = (await c.search(terms.length === 1 ? terms[0] : { or: terms }, { uid: true })) || [];
+      const page = uids.filter((u) => !ex.has(sent.path + '|' + u)).slice(-20);
+      return fetchSummaries(c, sent.path, page, mb.uidValidity);
+    }, { readOnly: true }), 10000, 'timeout');
+  } catch (e) { console.error('threadRelated', e.message); return []; }
 }
 
 /* --------------------------------------------------------------- viewer */
@@ -1704,6 +1750,23 @@ handle('status:get', () => status);
 
 handle('folders:list', (q) => listFolders(q || {}));
 handle('sync:state', () => ({ ...sync }));
+let prefetching = Promise.resolve();
+handle('messages:prefetch', ({ path: p, uids }) => {
+  const cache = loadCache(p);
+  if (!cache.uidValidity) return false;
+  const need = uids.filter((u) => !fs.existsSync(bodyFile(p, cache.uidValidity, u))).slice(0, 6);
+  if (!need.length) return true;
+  prefetching = prefetching.then(() => syncConn.withBox(p, async (c, mb) => {
+    const uidv = String(mb.uidValidity);
+    for await (const m of c.fetch(uidRanges(need), { uid: true, source: true, size: true }, { uid: true })) {
+      if (!m.source || m.size > 15 * 1024 * 1024) continue;
+      const f = bodyFile(p, uidv, m.uid);
+      await fs.promises.mkdir(path.dirname(f), { recursive: true });
+      await fs.promises.writeFile(f, m.source);
+    }
+  }, { readOnly: true })).catch((e) => console.error('prefetch', e.message));
+  return true;
+});
 handle('sync:control', ({ pause, now }) => {
   if (pause !== undefined) {
     sync.paused = !!pause; cfg.syncPaused = sync.paused; saveConfig();

@@ -496,45 +496,55 @@ const showRow = debounce(async (r, quiet) => {
     if (!m.seen && S.settings.markReadOnOpen !== false) { m.seen = true; bumpUnseen(m.path, -1); changed = true; }
   }
   if (changed) { updateRowFor(r.latest); $(`#list .row[data-key="${CSS.escape(r.key)}"]`)?.classList.add('selected'); updateToolbar(); }
+  prefetchAround(r);
   let entries = msgs.map((msg, i) => ({ msg, sum: members[i] }));
-  reader.innerHTML = '';
-  if (members.length > 1 || threadingOn()) {
-    // pull in my own replies from Sent
-    if (threadingOn() && !isSentLike(r.latest.path)) {
-      try {
-        const rel = await api.invoke('thread:related', {
-          messageIds: members.map((m) => m.messageId), inReplyTo: members.map((m) => m.inReplyTo),
-          exclude: members.map(key)
-        });
-        if (token !== showToken) return;
-        if (rel && rel.length) {
-          const relMsgs = await Promise.all(rel.map((m) => api.invoke('message:get', { path: m.path, uid: m.uid, markSeen: false })));
-          if (token !== showToken) return;
-          entries = entries.concat(relMsgs.map((msg, i) => ({ msg, sum: rel[i], mine: true })));
-          entries.sort((a, b) => new Date(b.msg.date) - new Date(a.msg.date));
-        }
-      } catch { }
+  const draw = () => {
+    reader.innerHTML = '';
+    if (entries.length > 1) {
+      const head = document.createElement('div');
+      head.className = 'thread-head';
+      head.innerHTML = `<div class="t-subj">${esc(normSubjDisplay(r.latest.subject))}</div><div class="t-count">${plural(entries.length, 'μήνυμα', 'μηνύματα')}</div>`;
+      reader.appendChild(head);
     }
-  }
-  if (entries.length > 1) {
-    const head = document.createElement('div');
-    head.className = 'thread-head';
-    head.innerHTML = `<div class="t-subj">${esc(normSubjDisplay(r.latest.subject))}</div><div class="t-count">${plural(entries.length, 'μήνυμα', 'μηνύματα')}</div>`;
-    reader.appendChild(head);
-  }
-  entries.forEach((e, i) => {
-    const card = document.createElement('div');
-    card.className = 'msg-card' + (entries.length > 1 ? ' in-thread' : '');
-    reader.appendChild(card);
-    renderCard(card, e.msg, e.sum, { collapsed: entries.length > 1 && i > 0 && e.sum.seen !== false && i >= 3, mine: e.mine, thread: entries.length > 1 });
-  });
-  if (members.length > 12) {
-    const more = document.createElement('div');
-    more.className = 'list-more';
-    more.textContent = `+ ${members.length - 12} παλαιότερα μηνύματα στη συζήτηση`;
-    reader.appendChild(more);
+    entries.forEach((e, i) => {
+      const card = document.createElement('div');
+      card.className = 'msg-card' + (entries.length > 1 ? ' in-thread' : '');
+      reader.appendChild(card);
+      renderCard(card, e.msg, e.sum, { collapsed: entries.length > 1 && i > 0 && e.sum.seen !== false && i >= 3, mine: e.mine, thread: entries.length > 1 });
+    });
+    if (members.length > 12) {
+      const more = document.createElement('div');
+      more.className = 'list-more';
+      more.textContent = `+ ${members.length - 12} παλαιότερα μηνύματα στη συζήτηση`;
+      reader.appendChild(more);
+    }
+  };
+  draw(); // show the message right away
+  // then, in the background, add my own replies from Sent (if any)
+  if (threadingOn() && !isSentLike(r.latest.path)) {
+    try {
+      const rel = await api.invoke('thread:related', {
+        messageIds: members.map((m) => m.messageId), inReplyTo: members.map((m) => m.inReplyTo),
+        exclude: members.map(key)
+      });
+      if (token !== showToken || !rel || !rel.length) return;
+      const relMsgs = await Promise.all(rel.map((m) => api.invoke('message:get', { path: m.path, uid: m.uid, markSeen: false })));
+      if (token !== showToken) return;
+      const scroll = reader.scrollTop;
+      entries = entries.concat(relMsgs.map((msg, i) => ({ msg, sum: rel[i], mine: true })));
+      entries.sort((a, b) => new Date(b.msg.date) - new Date(a.msg.date));
+      draw();
+      reader.scrollTop = scroll;
+    } catch { }
   }
 }, 60);
+
+function prefetchAround(r) {
+  const i = S.rows.indexOf(r);
+  if (i < 0) return;
+  const near = [S.rows[i + 1], S.rows[i + 2], S.rows[i + 3], S.rows[i - 1]].filter(Boolean).map((x) => x.latest).filter((m) => m.path === r.latest.path);
+  if (near.length) api.invoke('messages:prefetch', { path: r.latest.path, uids: near.map((m) => m.uid) }).catch(() => { });
+}
 
 function normSubjDisplay(s) { return String(s || '(Χωρίς θέμα)').replace(/^\s*((re|fwd?|fw|απ|σχετ|πρθ)\s*:\s*)+/i, ''); }
 
@@ -1230,6 +1240,7 @@ function setupEvents() {
     else sendCountdown(q);
   });
   api.on('send:done', (d) => { if (!VIEWER) toast(d.warning || 'Το μήνυμα στάλθηκε'); });
+  api.on('send:warning', (d) => { if (!VIEWER) toast(d.warning); });
   api.on('send:failed', (d) => { if (!VIEWER) toast('Αποτυχία αποστολής: ' + d.error, { label: 'Εξερχόμενα', fn: () => openFolder(OUTBOX) }); });
   window.addEventListener('focus', () => document.body.classList.remove('blurred'));
 }
@@ -1432,7 +1443,7 @@ function showPrefs(tab = 'general', ruleDraft) {
         <label>Εκκίνηση:</label><label class="check"><input type="checkbox" id="s-login" ${st.startWithWindows ? 'checked' : ''}> Άνοιγμα με την εκκίνηση των Windows</label>
         <label>Εμφάνιση:</label><label class="check"><input type="checkbox" id="s-mat" ${st.translucentSidebar ? 'checked' : ''}> Ημιδιαφανής πλαϊνή στήλη (Windows 11)</label>
         <label>Λήψη για χρήση<br>εκτός σύνδεσης:</label><select class="field" id="s-off" style="width:220px">
-          ${[['all', 'Όλα τα μηνύματα'], ['365', 'Τελευταίο έτος'], ['90', 'Τελευταίοι 3 μήνες'], ['30', 'Τελευταίες 30 ημέρες'], ['none', 'Μόνο όταν ανοίγω ένα μήνυμα']].map(([v, l]) => `<option value="${v}" ${String(st.offlineScope || 'all') === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+          ${[['smart', 'Μόνο τα πιο πρόσφατα (προτείνεται)'], ['none', 'Μόνο όταν ανοίγω ένα μήνυμα'], ['30', 'Τελευταίες 30 ημέρες'], ['90', 'Τελευταίοι 3 μήνες'], ['365', 'Τελευταίο έτος'], ['all', 'Όλα τα μηνύματα']].map(([v, l]) => `<option value="${v}" ${String(st.offlineScope || 'smart') === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
         <label></label><label class="check"><input type="checkbox" id="s-skipt" ${st.offlineSkipTrash !== false ? 'checked' : ''}> Παράλειψη Κάδου και Ανεπιθύμητων</label>
         <label>Τοπικά δεδομένα:</label><div class="row-inline"><span id="s-size" class="hint">…</span><button class="btn" id="s-clear">Διαγραφή</button><button class="btn" id="s-log">Αρχείο καταγραφής</button></div>
       </div>`;
