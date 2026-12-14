@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="el">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; img-src 'self' data: blob: https: http:; style-src 'self' 'unsafe-inline' https: http:; font-src 'self' data: https:; frame-src 'self' about: data:; media-src data:">
+<title>Mail</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app">
+  <div class="traffic" id="traffic">
+    <button class="tl-close" data-act="close" title="Κλείσιμο"><svg viewBox="0 0 8 8"><path d="M1.5 1.5l5 5M6.5 1.5l-5 5" stroke="currentColor" stroke-width="1.2"/></svg></button>
+    <button class="tl-min" data-act="minimize" title="Ελαχιστοποίηση"><svg viewBox="0 0 8 8"><path d="M1.2 4h5.6" stroke="currentColor" stroke-width="1.3"/></svg></button>
+    <button class="tl-max" data-act="maximize" title="Μεγιστοποίηση"><svg viewBox="0 0 8 8"><path d="M2 2.2h3.6v3.6Z M6 5.8H2.4V2.2Z" fill="currentColor" transform="rotate(0)"/></svg></button>
+  </div>
+  <button class="tbtn sidebar-toggle" id="btn-sidebar" title="Εμφάνιση/απόκρυψη πλαϊνής στήλης"></button>
+
+  <aside id="sidebar">
+    <div class="sb-top drag"></div>
+    <div class="sb-scroll" id="sb-scroll"></div>
+    <div id="update-slot"></div>
+    <div class="sb-footer" id="sb-footer"></div>
+  </aside>
+  <div class="splitter" id="split-1"></div>
+
+  <section id="list-col">
+    <header class="list-header drag" id="list-header">
+      <div class="list-title"><h1 id="list-title">Εισερχόμενα</h1><div class="sub" id="list-sub"></div></div>
+      <button class="tbtn" id="btn-filter" title="Φίλτρο: μόνο μη αναγνωσμένα"></button>
+      <button class="tbtn" id="btn-getmail" title="Λήψη νέων μηνυμάτων (Ctrl+Shift+N)"></button>
+      <button class="tbtn" id="btn-compose" title="Νέο μήνυμα (Ctrl+N)"></button>
+    </header>
+    <div id="list" tabindex="0"></div>
+  </section>
+  <div class="splitter" id="split-2"></div>
+
+  <main id="content-col">
+    <header class="content-toolbar drag" id="content-toolbar">
+      <button class="tbtn" data-cmd="archive" title="Αρχειοθέτηση"></button>
+      <button class="tbtn" data-cmd="trash" title="Μεταφορά στον Κάδο (Delete)"></button>
+      <button class="tbtn" data-cmd="junk" title="Μεταφορά στα Ανεπιθύμητα"></button>
+      <div class="tsep"></div>
+      <button class="tbtn" data-cmd="reply" title="Απάντηση (Ctrl+R)"></button>
+      <button class="tbtn" data-cmd="replyAll" title="Απάντηση σε όλους (Ctrl+Shift+R)"></button>
+      <button class="tbtn" data-cmd="forward" title="Προώθηση (Ctrl+Shift+F)"></button>
+      <div class="tsep"></div>
+      <button class="tbtn" data-cmd="flag" title="Σημαία (Ctrl+Shift+L)"></button>
+      <button class="tbtn" data-cmd="unread" title="Σήμανση ως μη αναγνωσμένο (Ctrl+Shift+U)"></button>
+      <button class="tbtn" data-cmd="move" title="Μετακίνηση σε φάκελο"></button>
+      <div class="spacer"></div>
+      <div class="search" id="search">
+        <span id="search-ic"></span>
+        <input id="search-input" placeholder="Αναζήτηση" spellcheck="false">
+        <button class="clear" id="search-clear" title="Καθαρισμός"></button>
+      </div>
+    </header>
+    <div id="reader"><div class="reader-empty">Δεν επιλέχθηκε μήνυμα</div></div>
+  </main>
+</div>
+<div id="toast"></div>
+<script src="icons.js"></script>
+<script src="util.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

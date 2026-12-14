@@ -1,0 +1,74 @@
+{
+  "name": "mail-client",
+  "version": "1.0.0",
+  "description": "Mail client για Windows με εμφάνιση Apple Mail (IMAP/SMTP, Cosmote)",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --win --x64",
+    "release": "electron-builder --win --x64 --publish always"
+  },
+  "author": "tzortzistzo",
+  "license": "MIT",
+  "dependencies": {
+    "electron-log": "^5.4.4",
+    "electron-updater": "^6.8.11",
+    "imapflow": "^2.12.4",
+    "mailparser": "^3.15.5",
+    "nodemailer": "^10.6.7"
+  },
+  "devDependencies": {
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0"
+  },
+  "productName": "Mail",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tzortzistzo/mail-client.git"
+  },
+  "build": {
+    "appId": "gr.local.mail",
+    "productName": "Mail",
+    "artifactName": "Mail-Setup-${version}.${ext}",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "renderer/**",
+      "assets/**",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Mail",
+      "runAfterFinish": true,
+      "deleteAppDataOnUninstall": false
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "tzortzistzo",
+        "repo": "mail-client",
+        "releaseType": "release"
+      }
+    ]
+  }
+}

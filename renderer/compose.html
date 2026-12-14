@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="el">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; img-src 'self' data: blob: https: http:; style-src 'self' 'unsafe-inline'; font-src 'self' data:">
+<title>Νέο μήνυμα</title>
+<link rel="stylesheet" href="styles.css">
+<style>
+  body { background: var(--content-bg); display: flex; flex-direction: column; height: 100vh; }
+  .c-toolbar { height: 52px; flex-shrink: 0; display: flex; align-items: center; gap: 2px; padding: 0 12px 0 92px; position: relative; border-bottom: 1px solid var(--sep); background: color-mix(in srgb, var(--content-bg) 94%, var(--text) 6%); }
+  .c-toolbar .title { flex: 1; text-align: center; font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 0 10px; }
+  .send-btn { width: 34px; height: 28px; border-radius: 6px; border: none; background: transparent; color: var(--accent); padding: 4px 7px; }
+  .send-btn:hover { background: var(--btn-hover); }
+  .send-btn:disabled { opacity: .4; }
+  .send-btn svg { width: 19px; height: 19px; }
+  .fields { flex-shrink: 0; padding: 0 16px; }
+  .frow { display: flex; align-items: flex-start; border-bottom: 1px solid var(--sep); min-height: 34px; padding: 4px 0; gap: 6px; }
+  .frow > label { color: var(--text-2); width: 62px; text-align: right; flex-shrink: 0; padding-top: 5px; font-size: 13px; }
+  .frow .val { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; position: relative; }
+  .frow input.plain { border: none; outline: none; background: transparent; font-size: 13px; height: 25px; flex: 1; min-width: 120px; user-select: text; }
+  .frow .toggle-bcc { border: none; background: none; color: var(--text-3); font-size: 12px; padding: 5px 2px 0; }
+  .frow .toggle-bcc:hover { color: var(--accent); }
+  .chip { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 11px; background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--text); font-size: 12.5px; max-width: 280px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .chip.invalid { background: color-mix(in srgb, var(--danger) 18%, transparent); color: var(--danger); }
+  .chip.sel { background: var(--accent); color: #fff; }
+  .from-sel { border: none; background: transparent; font-size: 13px; height: 25px; outline: none; color: var(--text); }
+  .suggest { position: absolute; top: 100%; left: 0; z-index: 50; background: var(--card-bg); border-radius: 8px; box-shadow: 0 8px 28px rgba(0,0,0,.22), 0 0 0 .5px rgba(0,0,0,.18); min-width: 300px; padding: 4px; display: none; }
+  .suggest div { padding: 5px 10px; border-radius: 5px; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .suggest div small { color: var(--text-2); margin-left: 6px; }
+  .suggest div.act { background: var(--accent); color: #fff; }
+  .suggest div.act small { color: rgba(255,255,255,.8); }
+  .fmt-bar { display: none; align-items: center; gap: 2px; padding: 4px 12px; border-bottom: 1px solid var(--sep); flex-shrink: 0; flex-wrap: wrap; }
+  body.show-fmt .fmt-bar { display: flex; }
+  .fmt-bar .tbtn { width: 30px; height: 26px; }
+  .fmt-bar select { height: 24px; border: 1px solid var(--sep-strong); border-radius: 5px; background: var(--card-bg); font-size: 12px; margin: 0 4px; }
+  .fmt-bar input[type=color] { width: 26px; height: 24px; border: none; background: none; padding: 0; }
+  #editor-wrap { flex: 1; overflow-y: auto; }
+  #editor { min-height: 100%; padding: 14px 18px 40px; outline: none; font: 14px/1.5 -apple-system, "Segoe UI Variable Text", "Segoe UI", sans-serif; user-select: text; word-wrap: break-word; cursor: text; }
+  #editor blockquote[type=cite] { margin: 6px 0; padding-left: 12px; border-left: 2px solid #1a73e8; color: #1a5fb4; }
+  @media (prefers-color-scheme: dark) { #editor blockquote[type=cite] { border-color: #4aa3ff; color: #9ec9ff; } }
+  #editor img { max-width: 100%; }
+  #editor .quote-header { color: var(--text-2); }
+  .att-bar { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 16px; border-top: 1px solid var(--sep); flex-shrink: 0; }
+  .att-bar:empty { display: none; }
+  .att-bar .att .x { width: 18px; height: 18px; border: none; background: none; padding: 3px; color: var(--text-2); border-radius: 4px; }
+  .att-bar .att .x:hover { background: var(--btn-active); }
+  body.dragging #editor-wrap { outline: 3px dashed var(--accent); outline-offset: -8px; }
+  .status { position: absolute; left: 50%; transform: translateX(-50%); bottom: 18px; }
+</style>
+</head>
+<body>
+<div class="c-toolbar drag">
+  <div class="traffic" id="traffic">
+    <button class="tl-close" data-act="close" title="Κλείσιμο"><svg viewBox="0 0 8 8"><path d="M1.5 1.5l5 5M6.5 1.5l-5 5" stroke="currentColor" stroke-width="1.2"/></svg></button>
+    <button class="tl-min" data-act="minimize" title="Ελαχιστοποίηση"><svg viewBox="0 0 8 8"><path d="M1.2 4h5.6" stroke="currentColor" stroke-width="1.3"/></svg></button>
+    <button class="tl-max" data-act="maximize" title="Μεγιστοποίηση"><svg viewBox="0 0 8 8"><path d="M2 2.2h3.6v3.6Z M6 5.8H2.4V2.2Z" fill="currentColor"/></svg></button>
+  </div>
+  <button class="send-btn" id="btn-send" title="Αποστολή (Ctrl+Enter)"></button>
+  <div class="title" id="win-title">Νέο μήνυμα</div>
+  <button class="tbtn" id="btn-fmt" title="Μορφοποίηση"></button>
+  <button class="tbtn" id="btn-attach" title="Επισύναψη αρχείων"></button>
+  <button class="tbtn" id="btn-draft" title="Αποθήκευση πρόχειρου (Ctrl+S)"></button>
+</div>
+<div class="fields">
+  <div class="frow"><label>Προς:</label><div class="val" data-field="to"></div><button class="toggle-bcc" id="toggle-cc">Κοιν./Κρυφή</button></div>
+  <div class="frow cc-row" style="display:none"><label>Κοιν.:</label><div class="val" data-field="cc"></div></div>
+  <div class="frow cc-row" style="display:none"><label>Κρυφή:</label><div class="val" data-field="bcc"></div></div>
+  <div class="frow"><label>Θέμα:</label><div class="val"><input class="plain" id="subject" spellcheck="true"></div></div>
+  <div class="frow"><label>Από:</label><div class="val"><span id="from" style="padding-top:4px"></span></div></div>
+</div>
+<div class="fmt-bar" id="fmt-bar">
+  <select id="fmt-font" title="Γραμματοσειρά">
+    <option value="">Σύστημα</option><option>Arial</option><option>Calibri</option><option>Georgia</option><option>Helvetica</option><option>Times New Roman</option><option>Verdana</option><option>Courier New</option>
+  </select>
+  <select id="fmt-size" title="Μέγεθος">
+    <option value="2">Μικρό</option><option value="3" selected>Κανονικό</option><option value="4">Μεγάλο</option><option value="5">Πολύ μεγάλο</option>
+  </select>
+  <button class="tbtn" data-exec="bold" title="Έντονα (Ctrl+B)"></button>
+  <button class="tbtn" data-exec="italic" title="Πλάγια (Ctrl+I)"></button>
+  <button class="tbtn" data-exec="underline" title="Υπογράμμιση (Ctrl+U)"></button>
+  <button class="tbtn" data-exec="strikeThrough" title="Διακριτή διαγραφή"></button>
+  <input type="color" id="fmt-color" title="Χρώμα κειμένου" value="#d70015">
+  <div class="tsep"></div>
+  <button class="tbtn" data-exec="insertUnorderedList" title="Λίστα με κουκκίδες"></button>
+  <button class="tbtn" data-exec="insertOrderedList" title="Αριθμημένη λίστα"></button>
+  <button class="tbtn" data-exec="indent" title="Αύξηση εσοχής"></button>
+  <button class="tbtn" data-exec="outdent" title="Μείωση εσοχής"></button>
+  <button class="tbtn" id="fmt-link" title="Σύνδεσμος (Ctrl+K)"></button>
+</div>
+<div id="editor-wrap"><div id="editor" contenteditable="true" spellcheck="true"></div></div>
+<div class="att-bar" id="att-bar"></div>
+<div id="toast"></div>
+<script src="icons.js"></script>
+<script src="util.js"></script>
+<script src="compose.js"></script>
+</body>
+</html>
