@@ -379,3 +379,17 @@ select.field { padding: 0 4px; }
 .prefs { width: 680px; }
 body.viewer #sidebar, body.viewer #list-col, body.viewer .splitter, body.viewer .sidebar-toggle, body.viewer .search { display: none !important; }
 body.viewer .content-toolbar { padding-left: 92px; }
+
+/* ---- v1.2 ---- */
+.upd-state svg, .sync-title .st-ic svg, .reader-empty svg { width: 14px; height: 14px; }
+.upd-state .spin, .btn .spin { width: 14px !important; height: 14px !important; }
+.sync-bar { margin: 0 10px 6px; padding: 8px 10px; border-radius: 8px; background: color-mix(in srgb, var(--text) 6%, transparent); font-size: 11.5px; }
+.sync-bar.err .sync-title { color: var(--danger); }
+.sync-top { display: flex; align-items: center; gap: 6px; }
+.sync-title { flex: 1; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+.sync-title .st-ic { width: 13px; height: 13px; display: inline-block; }
+.sync-sub { color: var(--text-2); margin-top: 4px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sync-bar .progress { margin-top: 6px; }
+.sync-btn { width: 22px; height: 20px; border: none; background: none; border-radius: 5px; padding: 3px; color: var(--text-2); flex-shrink: 0; }
+.sync-btn:hover { background: var(--btn-hover); }
+.reader-empty .btn { font-size: 13px; }

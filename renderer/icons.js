@@ -35,6 +35,8 @@ window.ICONS = {
   check: `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="#34c759"/><path d="m8 12.2 2.8 2.8L16.2 9.6" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
   rules: P('<path d="M4 6h10M4 12h7M4 18h10"/><path d="m16 9 4 3-4 3"/><path d="M11 12h9"/>'),
   clock: P('<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>'),
+  pause: `<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6.5" y="5" width="4" height="14" rx="1.2"/><rect x="13.5" y="5" width="4" height="14" rx="1.2"/></svg>`,
+  play: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7.5 5.2v13.6a1 1 0 0 0 1.5.86l11-6.8a1 1 0 0 0 0-1.72l-11-6.8a1 1 0 0 0-1.5.86Z"/></svg>`,
   close: P('<path d="M6 6l12 12M18 6 6 18"/>'),
   person: P('<circle cx="12" cy="8.5" r="3.8"/><path d="M4.5 20a7.5 7.5 0 0 1 15 0"/>'),
   plus: P('<path d="M12 5v14M5 12h14"/>'),

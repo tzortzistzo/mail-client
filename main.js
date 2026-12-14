@@ -15,6 +15,13 @@ const iconv = require('iconv-lite');
 const { convert: htmlToText } = require('html-to-text');
 
 if (process.env.MAIL_USER_DATA) app.setPath('userData', process.env.MAIL_USER_DATA);
+const log = require('electron-log/main');
+log.initialize();
+log.transports.file.maxSize = 5 * 1024 * 1024;
+console.error = (...a) => log.error(...a);
+console.warn = (...a) => log.warn(...a);
+process.on('uncaughtException', (e) => log.error('uncaught', e));
+process.on('unhandledRejection', (e) => log.error('unhandled', e));
 app.setAppUserModelId('gr.local.mail');
 if (!app.requestSingleInstanceLock()) { app.quit(); }
 
@@ -40,6 +47,8 @@ const DEFAULT_SETTINGS = {
   runInBackground: true,
   startWithWindows: false,
   showAuthWarnings: true,
+  offlineScope: 'all',
+  offlineSkipTrash: true,
   rules: []
 };
 function readJSON(file, fallback) {
@@ -252,8 +261,6 @@ function openCompose(init) {
 }
 
 /* --------------------------------------------------------------------- IMAP */
-let imap = null;
-let imapConnecting = null;
 let status = { state: 'idle', error: null };
 
 function setStatus(state, error = null) {
@@ -277,51 +284,62 @@ function imapOptions() {
   };
 }
 
-async function getImap() {
-  if (!cfg.account) throw new Error('Δεν έχει ρυθμιστεί λογαριασμός');
-  if (imap && imap.usable) return imap;
-  if (imapConnecting) return imapConnecting;
-  imapConnecting = (async () => {
-    setStatus('connecting');
-    const c = new ImapFlow(imapOptions());
-    c.on('error', (err) => console.error('imap error', err && err.message));
-    c.on('close', () => { if (imap === c) { imap = null; } });
-    try {
-      await c.connect();
-    } catch (err) {
-      setStatus('error', friendlyError(err));
+// Separate IMAP connections so that one slow task never blocks another:
+//  ops  – lists, flags, moves, folders
+//  body – opening the message the user clicked (highest priority)
+//  sync – background download of messages for offline use
+function makeConn(name, { reportStatus = false } = {}) {
+  let client = null, connecting = null;
+  const get = async () => {
+    if (!cfg.account) throw new Error('Δεν έχει ρυθμιστεί λογαριασμός');
+    if (client && client.usable) return client;
+    if (connecting) return connecting;
+    connecting = (async () => {
+      if (reportStatus) setStatus('connecting');
+      const c = new ImapFlow(imapOptions());
+      c.on('error', (err) => console.error(`imap[${name}] error`, err && err.message));
+      c.on('close', () => { if (client === c) client = null; });
+      try { await c.connect(); }
+      catch (err) { if (reportStatus) setStatus('error', friendlyError(err)); throw err; }
+      client = c;
+      if (reportStatus) setStatus('online');
+      return c;
+    })();
+    try { return await connecting; } finally { connecting = null; }
+  };
+  const run = async (fn) => {
+    try { return await fn(await get()); }
+    catch (err) {
+      if (isConnErr(err)) {
+        try { client && client.close(); } catch { }
+        client = null;
+        return await fn(await get());
+      }
       throw err;
     }
-    imap = c;
-    setStatus('online');
-    return c;
-  })();
-  try { return await imapConnecting; } finally { imapConnecting = null; }
-}
-
-function isConnErr(err) {
-  const s = String((err && (err.code || '')) + ' ' + (err && err.message || ''));
-  return /NoConnection|ETIMEDOUT|ECONNRESET|EPIPE|closed|Socket|not available|ECONNREFUSED|EHOSTUNREACH|ENOTFOUND/i.test(s);
-}
-
-async function withImap(fn) {
-  try {
-    return await fn(await getImap());
-  } catch (err) {
-    if (isConnErr(err)) {
-      try { imap && imap.close(); } catch { }
-      imap = null;
-      return await fn(await getImap());
-    }
-    throw err;
-  }
-}
-
-async function withMailbox(mbPath, fn, opts = {}) {
-  return withImap(async (c) => {
+  };
+  const withBox = (mbPath, fn, opts = {}) => run(async (c) => {
     const lock = await c.getMailboxLock(mbPath, opts);
     try { return await fn(c, c.mailbox); } finally { lock.release(); }
   });
+  const close = () => { try { client && client.logout().catch(() => { }); } catch { } client = null; };
+  return { get, run, withBox, close, get client() { return client; } };
+}
+const opsConn = makeConn('ops', { reportStatus: true });
+const bodyConn = makeConn('body');
+const syncConn = makeConn('sync');
+
+function isConnErr(err) {
+  const s = String((err && (err.code || '')) + ' ' + (err && err.message || ''));
+  return /NoConnection|ETIMEDOUT|ECONNRESET|EPIPE|closed|Socket|not available|ECONNREFUSED|EHOSTUNREACH|ENOTFOUND|Connection not available/i.test(s);
+}
+const withImap = (fn) => opsConn.run(fn);
+const withMailbox = (mbPath, fn, opts) => opsConn.withBox(mbPath, fn, opts);
+function closeAllConns() { opsConn.close(); bodyConn.close(); syncConn.close(); }
+
+function withTimeout(promise, ms, msg) {
+  let t;
+  return Promise.race([promise, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(msg)), ms); })]).finally(() => clearTimeout(t));
 }
 
 function friendlyError(err) {
@@ -343,8 +361,20 @@ const SPECIAL_NAMES = {
 const SPECIAL_ORDER = ['\\Inbox', '\\Drafts', '\\Sent', '\\Junk', '\\Trash', '\\Archive'];
 let folderCache = [];
 
-async function listFolders() {
-  const list = await withImap((c) => c.list({ statusQuery: { messages: true, unseen: true } }));
+const folderStatus = readJSON(path.join(USER, 'folder-status.json'), {});
+let folderStatusTimer = null;
+function saveFolderStatus() {
+  clearTimeout(folderStatusTimer);
+  folderStatusTimer = setTimeout(() => { try { writeJSON(path.join(USER, 'folder-status.json'), folderStatus); } catch { } }, 2000);
+}
+function applyStatus(f) {
+  const st = folderStatus[f.path];
+  if (st) { f.unseen = st.unseen || 0; f.messages = st.messages || 0; }
+  return f;
+}
+
+async function listFolders({ extra = [] } = {}) {
+  const list = await withImap((c) => c.list());
   const folders = list.map((f) => {
     let special = f.specialUse || null;
     if (f.path.toUpperCase() === 'INBOX') special = '\\Inbox';
@@ -356,11 +386,10 @@ async function listFolders() {
       parent: f.parentPath || (f.parent && f.parent.length ? f.parent.join(f.delimiter) : ''),
       special,
       selectable: !(f.flags && (f.flags.has('\\Noselect') || f.flags.has('\\NonExistent'))),
-      unseen: f.status ? (f.status.unseen || 0) : 0,
-      messages: f.status ? (f.status.messages || 0) : 0
+      unseen: 0,
+      messages: 0
     };
   });
-  // keep only first folder per special-use
   const seen = new Set();
   for (const f of folders) {
     if (f.special) { if (seen.has(f.special)) f.special = null, f.name = f.rawName; else seen.add(f.special); }
@@ -371,8 +400,36 @@ async function listFolders() {
     if (ia !== ib) return (ia < 0 ? 98 : ia) - (ib < 0 ? 98 : ib);
     return a.path.localeCompare(b.path, 'el');
   });
+  // live STATUS only for the folders that matter right now; the rest come from the background sync
+  const live = new Set(folders.filter((f) => f.selectable && (f.special === '\\Inbox' || f.special === '\\Drafts' || extra.includes(f.path) || !folderStatus[f.path])).map((f) => f.path));
+  const firstRun = !Object.keys(folderStatus).length;
+  for (const p of live) {
+    if (firstRun && live.size > 6 && !folders.find((f) => f.path === p && (f.special === '\\Inbox' || f.special === '\\Drafts' || extra.includes(p)))) continue;
+    try {
+      const st = await withImap((c) => c.status(p, { messages: true, unseen: true }));
+      folderStatus[p] = { messages: st.messages || 0, unseen: st.unseen || 0 };
+    } catch (e) { console.error('status', p, e.message); }
+  }
+  saveFolderStatus();
+  folders.forEach(applyStatus);
   folderCache = folders;
   return folders;
+}
+
+async function refreshAllStatuses(conn) {
+  const changed = {};
+  for (const f of folderCache.filter((x) => x.selectable)) {
+    try {
+      const st = await conn.run((c) => c.status(f.path, { messages: true, unseen: true }));
+      const v = { messages: st.messages || 0, unseen: st.unseen || 0 };
+      const old = folderStatus[f.path];
+      folderStatus[f.path] = v;
+      applyStatus(f);
+      if (!old || old.messages !== v.messages || old.unseen !== v.unseen) changed[f.path] = v;
+    } catch (e) { console.error('status-all', f.path, e.message); }
+  }
+  saveFolderStatus();
+  if (Object.keys(changed).length) send('folders:status', changed);
 }
 
 async function specialFolder(use, createName) {
@@ -405,6 +462,7 @@ const memCache = new Map();
 function loadCache(mbPath) {
   if (memCache.has(mbPath)) return memCache.get(mbPath);
   const c = readJSON(cacheFile(mbPath), { uidValidity: null, previews: {}, items: [] });
+  if (!c.summaries) c.summaries = {};
   memCache.set(mbPath, c);
   return c;
 }
@@ -417,8 +475,8 @@ function saveCache(mbPath) {
     if (!c) return;
     // keep cache bounded
     const keys = Object.keys(c.previews);
-    if (keys.length > 6000) {
-      keys.map(Number).sort((a, b) => a - b).slice(0, keys.length - 5000).forEach((k) => delete c.previews[k]);
+    if (keys.length > 60000) {
+      keys.map(Number).sort((a, b) => a - b).slice(0, keys.length - 50000).forEach((k) => delete c.previews[k]);
     }
     try { writeJSON(cacheFile(mbPath), c); } catch (e) { console.error(e); }
   }, 1500));
@@ -535,83 +593,132 @@ function summarize(m, mbPath, preview, hasAtt) {
   };
 }
 
-async function fetchSummaries(c, mbPath, uids, uidValidity) {
-  if (!uids.length) return [];
-  const cache = loadCache(mbPath);
-  if (String(cache.uidValidity) !== String(uidValidity)) {
-    cache.uidValidity = String(uidValidity); cache.previews = {}; cache.items = [];
+function uidRanges(uids) {
+  const a = [...new Set(uids.map(Number))].sort((x, y) => x - y);
+  const out = [];
+  for (let i = 0; i < a.length; i++) {
+    let j = i;
+    while (j + 1 < a.length && a[j + 1] === a[j] + 1) j++;
+    out.push(j > i ? `${a[i]}:${a[j]}` : String(a[i]));
+    i = j;
   }
-  const raw = [];
-  for await (const m of c.fetch(uids.join(','), {
-    uid: true, envelope: true, flags: true, internalDate: true, bodyStructure: true, size: true
-  }, { uid: true })) raw.push(m);
-
-  const need = new Map(); // partKey -> [{uid, info}]
-  for (const m of raw) {
-    if (cache.previews[m.uid]) continue;
-    const info = findTextPart(m.bodyStructure);
-    const hasAtt = hasAttachments(m.bodyStructure);
-    if (!info) { cache.previews[m.uid] = { p: '', a: hasAtt }; continue; }
-    if (!need.has(info.part)) need.set(info.part, []);
-    need.get(info.part).push({ uid: m.uid, info, hasAtt });
-  }
-  for (const [key, arr] of need) {
-    const byUid = new Map(arr.map((x) => [x.uid, x]));
-    try {
-      for await (const m of c.fetch(arr.map((x) => x.uid).join(','), {
-        uid: true, bodyParts: [{ key, maxLength: 3000 }]
-      }, { uid: true })) {
-        const x = byUid.get(m.uid);
-        if (!x || !m.bodyParts) continue;
-        let buf = null;
-        for (const [, v] of m.bodyParts) { buf = v; break; }
-        if (!buf) continue;
-        let text = '';
-        try { text = makePreview(decodePart(buf, x.info.encoding, x.info.charset), x.info.html); } catch { }
-        cache.previews[m.uid] = { p: text, a: x.hasAtt };
-      }
-    } catch (err) { console.error('preview fetch', err.message); }
-    for (const x of arr) if (!cache.previews[x.uid]) cache.previews[x.uid] = { p: '', a: x.hasAtt };
-  }
-  const items = raw.map((m) => {
-    const pv = cache.previews[m.uid] || {};
-    return summarize(m, mbPath, pv.p, pv.a);
-  });
-  items.sort((a, b) => b.uid - a.uid);
-  for (const it of items) addContacts([it.from, ...(it.to || []), ...(it.cc || [])]);
-  saveCache(mbPath);
-  return items;
+  return out.join(',');
 }
 
-function buildSearch(q) {
+function cacheFor(mbPath, uidValidity) {
+  const cache = loadCache(mbPath);
+  if (uidValidity != null && String(cache.uidValidity) !== String(uidValidity)) {
+    cache.uidValidity = String(uidValidity); cache.previews = {}; cache.items = []; cache.summaries = {};
+  }
+  return cache;
+}
+
+function applyFlags(sum, flags) {
+  sum.seen = flags.has('\\Seen'); sum.flagged = flags.has('\\Flagged'); sum.answered = flags.has('\\Answered');
+  sum.forwarded = flags.has('$Forwarded'); sum.draft = flags.has('\\Draft');
+}
+
+async function fetchSummaries(c, mbPath, uids, uidValidity) {
+  if (!uids.length) return [];
+  const cache = cacheFor(mbPath, uidValidity);
+  const known = uids.filter((u) => cache.summaries[u]);
+  const unknown = uids.filter((u) => !cache.summaries[u]);
+  if (known.length) {
+    for await (const m of c.fetch(uidRanges(known), { uid: true, flags: true }, { uid: true })) {
+      const sum = cache.summaries[m.uid];
+      if (sum && m.flags) applyFlags(sum, m.flags);
+    }
+  }
+  if (unknown.length) {
+    const raw = [];
+    for await (const m of c.fetch(uidRanges(unknown), {
+      uid: true, envelope: true, flags: true, internalDate: true, bodyStructure: true, size: true
+    }, { uid: true })) raw.push(m);
+    const need = new Map();
+    for (const m of raw) {
+      if (cache.previews[m.uid]) continue;
+      const info = findTextPart(m.bodyStructure);
+      const hasAtt = hasAttachments(m.bodyStructure);
+      if (!info) { cache.previews[m.uid] = { p: '', a: hasAtt }; continue; }
+      if (!need.has(info.part)) need.set(info.part, []);
+      need.get(info.part).push({ uid: m.uid, info, hasAtt });
+    }
+    for (const [key, arr] of need) {
+      const byUid = new Map(arr.map((x) => [x.uid, x]));
+      try {
+        for await (const m of c.fetch(uidRanges(arr.map((x) => x.uid)), { uid: true, bodyParts: [{ key, maxLength: 3000 }] }, { uid: true })) {
+          const x = byUid.get(m.uid);
+          if (!x || !m.bodyParts) continue;
+          let buf = null;
+          for (const [, v] of m.bodyParts) { buf = v; break; }
+          if (!buf) continue;
+          let text = '';
+          try { text = makePreview(decodePart(buf, x.info.encoding, x.info.charset), x.info.html); } catch { }
+          cache.previews[m.uid] = { p: text, a: x.hasAtt };
+        }
+      } catch (err) { console.error('preview fetch', err.message); }
+      for (const x of arr) if (!cache.previews[x.uid]) cache.previews[x.uid] = { p: '', a: x.hasAtt };
+    }
+    for (const m of raw) {
+      const pv = cache.previews[m.uid] || {};
+      const sum = summarize(m, mbPath, pv.p, pv.a);
+      cache.summaries[m.uid] = sum;
+      addContacts([sum.from, ...(sum.to || []), ...(sum.cc || [])]);
+    }
+  }
+  saveCache(mbPath);
+  return uids.map((u) => cache.summaries[u]).filter(Boolean).sort((a, b) => b.uid - a.uid);
+}
+
+function buildSearch(q, withBody) {
   const crit = {};
   if (q.unseen) crit.seen = false;
   if (q.flagged) crit.flagged = true;
   if (q.text) {
     const t = q.text;
-    crit.or = [{ subject: t }, { from: t }, { to: t }, { body: t }];
+    crit.or = withBody ? [{ subject: t }, { from: t }, { to: t }, { body: t }] : [{ subject: t }, { from: t }, { to: t }];
   }
   if (!Object.keys(crit).length) crit.all = true;
   return crit;
 }
 
 async function listMessages({ path: mbPath, beforeUid, limit = 60, query }) {
+  if (beforeUid === 1) return { items: [], hasMore: false, total: 0 };
   return withMailbox(mbPath, async (c, mb) => {
-    let crit = query ? buildSearch(query) : { all: true };
-    if (beforeUid) crit = { ...crit, uid: `1:${Math.max(1, beforeUid - 1)}` };
-    if (beforeUid === 1) return { items: [], hasMore: false, total: mb.exists };
-    let uids = mb.exists ? (await c.search(crit, { uid: true })) || [] : [];
+    let uids;
+    if (query && query.text) {
+      const idx = loadIndex(mbPath, String(mb.uidValidity));
+      cacheFor(mbPath, mb.uidValidity);
+      const existing = new Set(mb.exists ? ((await c.search({ all: true }, { uid: true })) || []) : []);
+      const local = searchLocal(mbPath, query.text).filter((u) => existing.has(u));
+      let server = [];
+      if (!idx.complete && !query.localOnly) {
+        // not everything is downloaded yet: also ask the server (exact words only)
+        try { server = (await withTimeout(c.search(buildSearch({ text: query.text }, true), { uid: true }), 20000, 'timeout')) || []; }
+        catch (e) { console.error('server search', e.message); }
+      }
+      uids = [...new Set([...local, ...server])];
+    } else {
+      let crit = query ? buildSearch(query, false) : { all: true };
+      if (beforeUid) crit = { ...crit, uid: `1:${Math.max(1, beforeUid - 1)}` };
+      uids = mb.exists ? (await c.search(crit, { uid: true })) || [] : [];
+    }
     uids = uids.filter((u) => !beforeUid || u < beforeUid).sort((a, b) => a - b);
-    const page = uids.slice(-limit);
-    const items = await fetchSummaries(c, mbPath, page, mb.uidValidity);
+    const page = uids.slice(-(query && query.text ? Math.max(limit, 300) : limit));
+    let items = await fetchSummaries(c, mbPath, page, mb.uidValidity);
+    if (query && query.text) {
+      if (query.unseen) items = items.filter((m) => !m.seen);
+      if (query.flagged) items = items.filter((m) => m.flagged);
+    }
     if (!beforeUid && !query) {
       const cache = loadCache(mbPath);
       cache.items = items.slice(0, 80);
       cache.total = mb.exists;
       saveCache(mbPath);
+      folderStatus[mbPath] = { ...(folderStatus[mbPath] || {}), messages: mb.exists };
     }
-    return { items, hasMore: uids.length > limit, total: query ? uids.length : mb.exists, uidValidity: String(mb.uidValidity) };
-  }, { readOnly: false });
+    return { items, hasMore: !(query && query.text) && uids.length > page.length, total: query ? uids.length : mb.exists, uidValidity: String(mb.uidValidity) };
+  });
 }
 
 async function listFlagged() {
@@ -656,15 +763,38 @@ function addrList(v) {
   return out;
 }
 
+async function loadSource(mbPath, uid) {
+  const cache = loadCache(mbPath);
+  if (cache.uidValidity) {
+    const f = bodyFile(mbPath, cache.uidValidity, uid);
+    try {
+      const source = await fs.promises.readFile(f);
+      const sum = cache.summaries[uid];
+      const flags = new Set();
+      if (sum) { if (sum.seen) flags.add('\\Seen'); if (sum.flagged) flags.add('\\Flagged'); if (sum.answered) flags.add('\\Answered'); if (sum.draft) flags.add('\\Draft'); }
+      else flags.add('\\Seen');
+      return { source, flags, fromDisk: true };
+    } catch { }
+  }
+  const m = await withTimeout(bodyConn.withBox(mbPath, async (c, mb) => {
+    const r = await c.fetchOne(String(uid), { uid: true, source: true, flags: true }, { uid: true });
+    if (!r) throw new Error('Το μήνυμα δεν βρέθηκε (ίσως διαγράφηκε ή μετακινήθηκε).');
+    r.uidValidity = String(mb.uidValidity);
+    return r;
+  }), 120000, 'Ο διακομιστής αργεί να απαντήσει. Δοκιμάστε ξανά.');
+  try {
+    const f = bodyFile(mbPath, m.uidValidity, uid);
+    await fs.promises.mkdir(path.dirname(f), { recursive: true });
+    await fs.promises.writeFile(f, m.source);
+  } catch (e) { console.error('body save', e.message); }
+  return { source: m.source, flags: m.flags || new Set() };
+}
+
 async function getMessage({ path: mbPath, uid, markSeen = true }) {
   const key = mbPath + '|' + uid;
   let res = parsedCache.get(key);
   if (!res) {
-    const msg = await withMailbox(mbPath, async (c) => {
-      const m = await c.fetchOne(String(uid), { uid: true, source: true, flags: true }, { uid: true });
-      if (!m) throw new Error('Το μήνυμα δεν βρέθηκε (ίσως διαγράφηκε).');
-      return m;
-    });
+    const msg = await loadSource(mbPath, uid);
     const parsed = await simpleParser(msg.source, { skipImageLinks: true, keepCidLinks: true });
     let html = parsed.html || '';
     const attachments = [];
@@ -720,11 +850,11 @@ async function getMessage({ path: mbPath, uid, markSeen = true }) {
     parsedCache.set(key, res);
     if (parsedCache.size > 40) parsedCache.delete(parsedCache.keys().next().value);
   }
-  if (markSeen && cfg.settings.markReadOnOpen && !res.flags.includes('\\Seen')) {
-    try {
-      await withMailbox(mbPath, (c) => c.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true }));
-      res.flags.push('\\Seen');
-    } catch (e) { console.error(e); }
+  const sum = loadCache(mbPath).summaries[uid];
+  if (markSeen && cfg.settings.markReadOnOpen && (!res.flags.includes('\\Seen') || (sum && !sum.seen))) {
+    res.flags.includes('\\Seen') || res.flags.push('\\Seen');
+    if (sum) { sum.seen = true; saveCache(mbPath); }
+    bodyConn.withBox(mbPath, (c) => c.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true })).catch((e) => console.error('markSeen', e.message));
   }
   return res;
 }
@@ -737,7 +867,14 @@ async function setFlags({ path: mbPath, uids, add = [], remove = [] }) {
     if (add.length) await c.messageFlagsAdd(uidSet(uids), add, { uid: true });
     if (remove.length) await c.messageFlagsRemove(uidSet(uids), remove, { uid: true });
   });
+  const sc = loadCache(mbPath);
   for (const u of uids) {
+    const sm = sc.summaries[u];
+    if (sm) {
+      const fl = new Set([...(sm.seen ? ['\\Seen'] : []), ...(sm.flagged ? ['\\Flagged'] : []), ...(sm.answered ? ['\\Answered'] : []), ...(sm.forwarded ? ['$Forwarded'] : []), ...(sm.draft ? ['\\Draft'] : [])]);
+      add.forEach((f) => fl.add(f)); remove.forEach((f) => fl.delete(f));
+      applyFlags(sm, fl);
+    }
     const p = parsedCache.get(mbPath + '|' + u);
     if (p) { p.flags = p.flags.filter((f) => !remove.includes(f)); add.forEach((f) => { if (!p.flags.includes(f)) p.flags.push(f); }); }
   }
@@ -748,6 +885,7 @@ async function moveMessages({ path: mbPath, uids, dest }) {
   if (mbPath === dest) return { dest, uids: [] };
   const r = await withMailbox(mbPath, (c) => c.messageMove(uidSet(uids), dest, { uid: true }));
   for (const u of uids) parsedCache.delete(mbPath + '|' + u);
+  startSync(8000);
   let newUids = [];
   if (r && r.uidMap) newUids = uids.map((u) => r.uidMap.get(Number(u))).filter(Boolean);
   return { dest, uids: newUids };
@@ -882,6 +1020,238 @@ async function saveDraft(d, session) {
 }
 
 
+
+/* ------------------------------------------------- offline store & index */
+const BODY_DIR = path.join(USER, 'bodies');
+const INDEX_DIR = path.join(USER, 'index');
+fs.mkdirSync(INDEX_DIR, { recursive: true });
+const sha = (x) => crypto.createHash('sha1').update(String(x)).digest('hex');
+function acctKey() { return sha(cfg.account ? cfg.account.email : '').slice(0, 12); }
+function bodyFile(mbPath, uidv, uid) { return path.join(BODY_DIR, acctKey(), sha(mbPath).slice(0, 16), String(uidv), uid + '.eml'); }
+
+function normText(t) {
+  return String(t || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/ς/g, 'σ');
+}
+const indexMem = new Map();
+function indexFile(mbPath) { return path.join(INDEX_DIR, acctKey() + '-' + sha(mbPath).slice(0, 16) + '.json'); }
+function loadIndex(mbPath, uidv) {
+  let idx = indexMem.get(mbPath);
+  if (!idx) { idx = readJSON(indexFile(mbPath), { uidValidity: null, complete: false, docs: {} }); indexMem.set(mbPath, idx); }
+  if (uidv != null && String(idx.uidValidity) !== String(uidv)) {
+    idx.uidValidity = String(uidv); idx.docs = {}; idx.complete = false;
+  }
+  return idx;
+}
+const indexTimers = new Map();
+function saveIndex(mbPath, now) {
+  const write = () => { indexTimers.delete(mbPath); const idx = indexMem.get(mbPath); if (idx) try { writeJSON(indexFile(mbPath), idx); } catch (e) { console.error('index save', e.message); } };
+  clearTimeout(indexTimers.get(mbPath));
+  if (now) return write();
+  indexTimers.set(mbPath, setTimeout(write, 4000));
+}
+const STOPWORDS = new Set(('και την τον το τα τη του της των τις σας μας σου μου για με σε στο στη στην στον στα στις στους απο ειναι να θα η ο οι ενα μια ενας που δεν μη ως αν οτι' +
+  ' the and of to a an in for on at is are be with from by or this that').split(' '));
+function tokenize(t) { return normText(t).split(/[^\p{L}\p{N}@._-]+/u).map((w) => w.replace(/^[._-]+|[._-]+$/g, '')).filter((w) => w.length > 1); }
+function editDist(a, b, max) {
+  if (Math.abs(a.length - b.length) > max) return max + 1;
+  let prev = Array.from({ length: b.length + 1 }, (_, k) => k);
+  for (let x = 1; x <= a.length; x++) {
+    const cur = [x];
+    let rowMin = x;
+    for (let y = 1; y <= b.length; y++) {
+      cur[y] = Math.min(prev[y] + 1, cur[y - 1] + 1, prev[y - 1] + (a[x - 1] === b[y - 1] ? 0 : 1));
+      if (x > 1 && y > 1 && a[x - 1] === b[y - 2] && a[x - 2] === b[y - 1]) cur[y] = Math.min(cur[y], prev[y - 2] + 1); // swapped letters
+      if (cur[y] < rowMin) rowMin = cur[y];
+    }
+    if (rowMin > max) return max + 1;
+    prev = cur;
+  }
+  return prev[b.length];
+}
+const vocabMem = new Map(); // path -> { sig, vocab: Map(word -> Set(uid)) }
+function getVocab(mbPath) {
+  const idx = loadIndex(mbPath);
+  const cache = loadCache(mbPath);
+  const sameV = String(idx.uidValidity) === String(cache.uidValidity);
+  const sig = Object.keys(idx.docs).length + ':' + Object.keys(cache.summaries).length + ':' + idx.uidValidity;
+  const hit = vocabMem.get(mbPath);
+  if (hit && hit.sig === sig) return hit.vocab;
+  const vocab = new Map();
+  const add = (uid, text) => { for (const w of tokenize(text)) { let set = vocab.get(w); if (!set) vocab.set(w, set = new Set()); set.add(uid); } };
+  for (const [uid, d] of Object.entries(idx.docs)) add(Number(uid), `${d.f} ${d.t} ${d.s} ${d.x}`);
+  if (sameV || !idx.uidValidity) {
+    for (const [uid, m] of Object.entries(cache.summaries)) {
+      if (idx.docs[uid] && idx.docs[uid].x) continue;
+      add(Number(uid), `${addrText([m.from])} ${addrText([...(m.to || []), ...(m.cc || [])])} ${m.subject} ${m.preview}`);
+    }
+  }
+  vocabMem.set(mbPath, { sig, vocab });
+  return vocab;
+}
+// Accent/case-insensitive, typo-tolerant search over everything stored locally for a folder.
+function searchLocal(mbPath, q) {
+  let terms = [...new Set(tokenize(q))];
+  const strong = terms.filter((t) => !STOPWORDS.has(t));
+  if (strong.length) terms = strong;
+  if (!terms.length) return [];
+  const vocab = getVocab(mbPath);
+  let result = null;
+  for (const t of terms.sort((a, b) => b.length - a.length)) {
+    const maxD = t.length >= 8 ? 2 : (t.length >= 5 ? 1 : 0);
+    const hits = new Set();
+    for (const [w, uids] of vocab) {
+      const ok = t.length >= 3 ? w.includes(t) : w === t;
+      if (ok || (maxD && Math.abs(w.length - t.length) <= maxD && editDist(w, t, maxD) <= maxD)) {
+        for (const u of uids) if (!result || result.has(u)) hits.add(u);
+      }
+    }
+    result = hits;
+    if (!result.size) break;
+  }
+  return result ? [...result] : [];
+}
+function addrText(list) { return (list || []).map((a) => `${a.name || ''} ${a.address || ''}`).join(' '); }
+
+/* ------------------------------------------------------ background sync */
+const MAX_SYNC_SIZE = 30 * 1024 * 1024;
+const sync = { state: 'idle', done: 0, total: 0, folder: '', paused: !!cfg.syncPaused, error: null, at: null };
+let syncRunning = false, syncAgain = false, syncTimer = null, syncStop = false, syncEmitTimer = null;
+function emitSync(force) {
+  if (force) { clearTimeout(syncEmitTimer); syncEmitTimer = null; send('sync:progress', { ...sync }); return; }
+  if (syncEmitTimer) return;
+  syncEmitTimer = setTimeout(() => { syncEmitTimer = null; send('sync:progress', { ...sync }); }, 250);
+}
+function startSync(delay = 2000) {
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => runSync().catch((e) => console.error('sync', e)), delay);
+}
+function stopSync() { syncStop = true; clearTimeout(syncTimer); }
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function syncFolders() {
+  const skip = cfg.settings.offlineSkipTrash !== false ? ['\\Trash', '\\Junk'] : [];
+  const order = ['\\Inbox', '\\Sent', '\\Drafts', '\\Archive'];
+  return folderCache.filter((f) => f.selectable && !skip.includes(f.special)).sort((a, b) => {
+    const ia = order.indexOf(a.special), ib = order.indexOf(b.special);
+    return (ia < 0 ? 9 : ia) - (ib < 0 ? 9 : ib);
+  });
+}
+
+async function runSync() {
+  if (syncRunning) { syncAgain = true; return; }
+  if (!cfg.account) return;
+  syncRunning = true; syncStop = false; syncAgain = false;
+  const scope = cfg.settings.offlineScope || 'all';
+  try {
+    if (!folderCache.length) await listFolders();
+    sync.error = null;
+    if (scope === 'none' || sync.paused) { await refreshAllStatuses(syncConn); return; }
+    const since = scope === 'all' ? null : new Date(Date.now() - Number(scope) * 86400000);
+    const folders = syncFolders();
+    // quick estimate from known folder sizes so the bar can show "remaining" right away
+    const est = new Map();
+    for (const f of folders) {
+      const st = folderStatus[f.path];
+      const idx = loadIndex(f.path);
+      est.set(f.path, st && !since ? Math.max(0, (st.messages || 0) - Object.keys(idx.docs).length) : 0);
+    }
+    sync.done = 0; sync.total = [...est.values()].reduce((a, b) => a + b, 0);
+    sync.state = 'downloading'; sync.folder = folders[0] ? folders[0].name : ''; emitSync(true);
+    for (const f of folders) {
+      if (syncStop || sync.paused) return;
+      sync.folder = f.name; emitSync();
+      let r;
+      try {
+        r = await syncConn.withBox(f.path, async (c, mb) => {
+          const uids = mb.exists ? ((await c.search(since ? { since } : { all: true }, { uid: true })) || []) : [];
+          return { uids, uidv: String(mb.uidValidity), exists: mb.exists };
+        }, { readOnly: true });
+      } catch (e) { console.error('sync plan', f.path, e.message); sync.total -= est.get(f.path); continue; }
+      folderStatus[f.path] = { ...(folderStatus[f.path] || {}), messages: r.exists };
+      const idx = loadIndex(f.path, r.uidv);
+      const onServer = new Set(r.uids);
+      let pruned = false;
+      if (!since) for (const k of Object.keys(idx.docs)) {
+        if (!onServer.has(Number(k))) { delete idx.docs[k]; pruned = true; fs.promises.unlink(bodyFile(f.path, r.uidv, k)).catch(() => { }); }
+      }
+      const missing = r.uids.filter((u) => !idx.docs[u]).sort((a, b) => b - a);
+      sync.total += missing.length - est.get(f.path);
+      emitSync();
+      if (!missing.length) { idx.complete = !since; saveIndex(f.path, pruned); continue; }
+      const cache = cacheFor(f.path, r.uidv);
+      for (let i = 0; i < missing.length; i += 12) {
+        if (syncStop || sync.paused) { saveIndex(f.path, true); return; }
+        const batch = missing.slice(i, i + 12);
+        const got = [];
+        await syncConn.withBox(f.path, async (c) => {
+          const big = new Set();
+          for await (const m of c.fetch(uidRanges(batch), { uid: true, size: true }, { uid: true })) if (m.size > MAX_SYNC_SIZE) big.add(m.uid);
+          const small = batch.filter((u) => !big.has(u));
+          if (small.length) {
+            for await (const m of c.fetch(uidRanges(small), { uid: true, source: true, envelope: true, flags: true, internalDate: true, bodyStructure: true, size: true }, { uid: true })) got.push(m);
+          }
+          if (big.size) {
+            for await (const m of c.fetch(uidRanges([...big]), { uid: true, envelope: true, flags: true, internalDate: true, bodyStructure: true, size: true }, { uid: true })) got.push(m);
+          }
+        }, { readOnly: true });
+        for (const m of got) {
+          let text = '';
+          if (m.source) {
+            try {
+              const fpath = bodyFile(f.path, r.uidv, m.uid);
+              await fs.promises.mkdir(path.dirname(fpath), { recursive: true });
+              await fs.promises.writeFile(fpath, m.source);
+              const parsed = await simpleParser(m.source, { skipHtmlToText: false, skipImageLinks: true, skipTextToHtml: true });
+              text = parsed.text || '';
+            } catch (e) { console.error('sync store', e.message); }
+          }
+          const e = m.envelope || {};
+          idx.docs[m.uid] = { f: addrText(e.from), t: addrText([...(e.to || []), ...(e.cc || [])]), s: e.subject || '', x: text.replace(/\s+/g, ' ').slice(0, 4000) };
+          if (!cache.summaries[m.uid]) {
+            const hasAtt = hasAttachments(m.bodyStructure);
+            const pv = cache.previews[m.uid] || { p: makePreview(text, false), a: hasAtt };
+            cache.previews[m.uid] = pv;
+            cache.summaries[m.uid] = summarize(m, f.path, pv.p, pv.a);
+          } else if (m.flags) applyFlags(cache.summaries[m.uid], m.flags);
+        }
+        for (const u of batch) if (!idx.docs[u]) idx.docs[u] = { f: '', t: '', s: '', x: '' };
+        sync.done += batch.length;
+        emitSync();
+        saveIndex(f.path); saveCache(f.path);
+        await sleep(40);
+      }
+      idx.complete = !since;
+      saveIndex(f.path, true);
+    }
+    sync.state = 'checking'; sync.folder = ''; emitSync(true);
+    await refreshAllStatuses(syncConn);
+  } catch (e) {
+    console.error('sync failed', e);
+    sync.error = friendlyError(e);
+    syncAgain = false;
+    clearTimeout(syncTimer);
+    syncTimer = setTimeout(() => runSync().catch(() => { }), 60000);
+  } finally {
+    syncRunning = false;
+    if (!sync.error) { sync.state = 'idle'; sync.at = Date.now(); }
+    sync.folder = '';
+    emitSync(true);
+    if (syncAgain) startSync(1500);
+    else if (!sync.error) { clearTimeout(syncTimer); syncTimer = setTimeout(() => runSync().catch(() => { }), 10 * 60 * 1000); }
+  }
+}
+
+function dirSize(dir) {
+  let n = 0;
+  try {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p2 = path.join(dir, e.name);
+      if (e.isDirectory()) n += dirSize(p2); else { try { n += fs.statSync(p2).size; } catch { } }
+    }
+  } catch { }
+  return n;
+}
+
 /* ------------------------------------------------------- authentication */
 function parseAuth(raw, from) {
   if (!raw) return null;
@@ -1010,14 +1380,28 @@ async function applyRules({ uidRange } = {}) {
 /* ------------------------------------------------------- search & thread */
 async function searchAll(query) {
   if (!folderCache.length) await listFolders();
-  const paths = folderCache.filter((f) => f.selectable && !['\\Trash', '\\Junk'].includes(f.special)).map((f) => f.path);
   const all = [];
-  for (const p of paths) {
-    try { all.push(...(await listMessages({ path: p, query: { ...query, scope: undefined }, limit: 100 })).items); }
-    catch (e) { console.error('searchAll', p, e.message); }
+  for (const f of folderCache.filter((x) => x.selectable && !['\\Trash', '\\Junk'].includes(x.special))) {
+    const idx = loadIndex(f.path);
+    const cache = loadCache(f.path);
+    const useServer = !idx.complete && (f.special === '\\Inbox' || f.special === '\\Sent');
+    if (useServer) {
+      try { all.push(...(await listMessages({ path: f.path, query: { ...query, scope: undefined }, limit: 200 })).items); }
+      catch (e) { console.error('searchAll', f.path, e.message); }
+      continue;
+    }
+    if (String(idx.uidValidity) !== String(cache.uidValidity)) continue;
+    for (const u of searchLocal(f.path, query.text || '')) {
+      const sm = cache.summaries[u];
+      if (!sm) continue;
+      if (query.unseen && sm.seen) continue;
+      if (query.flagged && !sm.flagged) continue;
+      all.push(sm);
+    }
   }
   all.sort((a, b) => new Date(b.date) - new Date(a.date));
-  return { items: all, hasMore: false, total: all.length };
+  const items = all.slice(0, 500);
+  return { items, hasMore: false, total: all.length };
 }
 async function threadRelated({ messageIds = [], inReplyTo = [], exclude = [] }) {
   const sent = folderCache.find((f) => f.special === '\\Sent');
@@ -1177,9 +1561,19 @@ async function startIdle() {
     clearTimeout(changeTimer);
     changeTimer = setTimeout(() => send('mailbox:changed', { path: 'INBOX' }), 700);
   };
-  c.on('exists', (d) => { if (d.count > d.prevCount) checkNewMail(c); changed(); });
+  c.on('exists', (d) => { if (d.count > d.prevCount) { checkNewMail(c); startSync(4000); } changed(); });
   c.on('expunge', changed);
-  c.on('flags', changed);
+  let flagTimer = null;
+  c.on('flags', (d) => {
+    if (d && d.uid && d.flags) {
+      const sm = loadCache('INBOX').summaries[d.uid];
+      if (sm) applyFlags(sm, d.flags);
+      send('flags:changed', { path: 'INBOX', uid: d.uid, flags: [...d.flags] });
+    } else {
+      clearTimeout(flagTimer);
+      flagTimer = setTimeout(() => send('mailbox:changed', { path: 'INBOX', light: true }), 3000);
+    }
+  });
   c.on('error', (e) => console.error('idle error', e && e.message));
   c.on('close', () => {
     if (idleClient === c) {
@@ -1285,15 +1679,14 @@ handle('account:save', async (d) => {
   cfg.account = { ...account, password: encryptPassword(pass) };
   if (changedAccount) { memCache.clear(); parsedCache.clear(); }
   saveConfig();
-  try { imap && imap.close(); } catch { }
-  imap = null; folderCache = [];
+  closeAllConns(); folderCache = [];
   startIdle();
+  startSync(3000);
   return publicAccount();
 });
 handle('account:remove', async () => {
-  stopIdle();
-  try { imap && imap.logout(); } catch { }
-  imap = null; folderCache = [];
+  stopIdle(); stopSync();
+  closeAllConns(); folderCache = [];
   delete cfg.account; saveConfig();
   memCache.clear(); parsedCache.clear();
   try { for (const f of fs.readdirSync(CACHE_DIR)) fs.unlinkSync(path.join(CACHE_DIR, f)); } catch { }
@@ -1304,11 +1697,33 @@ handle('settings:set', (s) => {
   cfg.settings = { ...cfg.settings, ...s }; saveConfig();
   if ('startWithWindows' in s && app.isPackaged) app.setLoginItemSettings({ openAtLogin: !!s.startWithWindows, args: ['--hidden'] });
   if ('runInBackground' in s) { if (s.runInBackground) createTray(); }
+  if ('offlineScope' in s || 'offlineSkipTrash' in s) startSync(500);
   return cfg.settings;
 });
 handle('status:get', () => status);
 
-handle('folders:list', () => listFolders());
+handle('folders:list', (q) => listFolders(q || {}));
+handle('sync:state', () => ({ ...sync }));
+handle('sync:control', ({ pause, now }) => {
+  if (pause !== undefined) {
+    sync.paused = !!pause; cfg.syncPaused = sync.paused; saveConfig();
+    if (pause) { syncStop = true; } else startSync(200);
+    emitSync(true);
+  }
+  if (now) startSync(100);
+  return { ...sync };
+});
+handle('storage:info', () => ({ bytes: dirSize(path.join(BODY_DIR, cfg.account ? acctKey() : '_')) + dirSize(INDEX_DIR), logFile: log.transports.file.getFile().path }));
+handle('storage:clear', async () => {
+  stopSync();
+  await sleep(300);
+  try { fs.rmSync(path.join(BODY_DIR, acctKey()), { recursive: true, force: true }); } catch { }
+  try { for (const f of fs.readdirSync(INDEX_DIR)) fs.unlinkSync(path.join(INDEX_DIR, f)); } catch { }
+  indexMem.clear();
+  startSync(1000);
+  return true;
+});
+handle('log:open', () => { shell.showItemInFolder(log.transports.file.getFile().path); return true; });
 handle('folders:create', async ({ name, parent }) => {
   const f = parent ? folderCache.find((x) => x.path === parent) : null;
   const p = f ? f.path + (f.delimiter || '/') + name : name;
@@ -1612,12 +2027,12 @@ app.whenReady().then(() => {
   if (process.argv.includes('--hidden') && cfg.settings.runInBackground) mainWin.once('ready-to-show', () => setImmediate(() => mainWin.hide()));
   if (cfg.settings.runInBackground) createTray();
   scheduleOutbox();
-  if (cfg.account) startIdle();
+  if (cfg.account) { startIdle(); startSync(5000); }
   initUpdater();
   mainWin.webContents.on('did-finish-load', () => send('update:status', updateState));
 });
 app.on('window-all-closed', () => {
-  stopIdle();
-  try { imap && imap.logout(); } catch { }
+  stopIdle(); stopSync();
+  closeAllConns();
   app.quit();
 });

@@ -8,16 +8,10 @@
 </head>
 <body>
 <div id="app">
-  <div class="traffic" id="traffic">
-    <button class="tl-close" data-act="close" title="Κλείσιμο"><svg viewBox="0 0 8 8"><path d="M1.5 1.5l5 5M6.5 1.5l-5 5" stroke="currentColor" stroke-width="1.2"/></svg></button>
-    <button class="tl-min" data-act="minimize" title="Ελαχιστοποίηση"><svg viewBox="0 0 8 8"><path d="M1.2 4h5.6" stroke="currentColor" stroke-width="1.3"/></svg></button>
-    <button class="tl-max" data-act="maximize" title="Μεγιστοποίηση"><svg viewBox="0 0 8 8"><path d="M2 2.2h3.6v3.6Z M6 5.8H2.4V2.2Z" fill="currentColor" transform="rotate(0)"/></svg></button>
-  </div>
-  <button class="tbtn sidebar-toggle" id="btn-sidebar" title="Εμφάνιση/απόκρυψη πλαϊνής στήλης"></button>
-
   <aside id="sidebar">
     <div class="sb-top drag"></div>
     <div class="sb-scroll" id="sb-scroll"></div>
+    <div id="sync-slot"></div>
     <div id="update-slot"></div>
     <div class="sb-footer" id="sb-footer"></div>
   </aside>
@@ -58,6 +52,14 @@
     </header>
     <div id="reader"><div class="reader-empty">Δεν επιλέχθηκε μήνυμα</div></div>
   </main>
+  <!-- window controls last: on Windows later app-regions win, so these stay clickable above the drag areas -->
+  <div class="traffic" id="traffic">
+    <button class="tl-close" data-act="close" title="Κλείσιμο"><svg viewBox="0 0 8 8"><path d="M1.5 1.5l5 5M6.5 1.5l-5 5" stroke="currentColor" stroke-width="1.2"/></svg></button>
+    <button class="tl-min" data-act="minimize" title="Ελαχιστοποίηση"><svg viewBox="0 0 8 8"><path d="M1.2 4h5.6" stroke="currentColor" stroke-width="1.3"/></svg></button>
+    <button class="tl-max" data-act="maximize" title="Μεγιστοποίηση"><svg viewBox="0 0 8 8"><path d="M2 2.2h3.6v3.6Z M6 5.8H2.4V2.2Z" fill="currentColor" transform="rotate(0)"/></svg></button>
+  </div>
+  <button class="tbtn sidebar-toggle" id="btn-sidebar" title="Εμφάνιση/απόκρυψη πλαϊνής στήλης"></button>
+
 </div>
 <div id="toast"></div>
 <div id="link-status"></div>

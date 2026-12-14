@@ -32,7 +32,9 @@ const S = {
   lastSync: null,
   listToken: 0,
   outbox: [],
-  undo: null
+  undo: null,
+  sync: null,
+  loadingSig: null
 };
 const key = (m) => m.path + '|' + m.uid;
 
@@ -60,6 +62,7 @@ async function start() {
   await openFolder(S.current, { initial: true });
   refreshFolders();
   api.invoke('update:state').then(renderUpdate).catch(() => { });
+  api.invoke('sync:state').then(renderSync).catch(() => { });
   setInterval(() => { refreshFolders(); if (S.current !== 'INBOX' && S.current !== OUTBOX) reloadCurrent(true); }, 3 * 60 * 1000);
   setInterval(renderFooter, 30 * 1000);
 }
@@ -94,9 +97,18 @@ function paintIcons() {
 }
 
 /* --------------------------------------------------------------- folders */
+let foldersInFlight = null, foldersAgain = false;
 async function refreshFolders() {
-  const f = await safe(() => api.invoke('folders:list'));
-  if (f) { S.folders = f; S.lastSync = new Date(); renderSidebar(); updateTitle(); updateBadge(); }
+  if (foldersInFlight) { foldersAgain = true; return foldersInFlight; }
+  foldersInFlight = (async () => {
+    const extra = S.current && ![FLAGGED, OUTBOX].includes(S.current) ? [S.current] : [];
+    const f = await safe(() => api.invoke('folders:list', { extra }));
+    if (f) { S.folders = f; S.lastSync = new Date(); renderSidebar(); updateTitle(); updateBadge(); }
+  })();
+  try { await foldersInFlight; } finally {
+    foldersInFlight = null;
+    if (foldersAgain) { foldersAgain = false; setTimeout(refreshFolders, 500); }
+  }
 }
 
 function folderByPath(p) { return S.folders.find((f) => f.path === p); }
@@ -449,7 +461,7 @@ function moveCursor(delta, extend) {
 }
 
 /* ---------------------------------------------------------------- reader */
-function showReaderEmpty() { S.shownKey = null; $('#reader').innerHTML = '<div class="reader-empty">Δεν επιλέχθηκε μήνυμα</div>'; updateToolbar(); }
+function showReaderEmpty() { S.shownKey = null; S.loadingSig = null; $('#reader').innerHTML = '<div class="reader-empty">Δεν επιλέχθηκε μήνυμα</div>'; updateToolbar(); }
 function showMulti(n) {
   S.shownKey = null;
   $('#reader').innerHTML = `<div class="multi"><div class="stack"><div></div><div></div><div></div></div><div class="n">${plural(n, 'μήνυμα', 'μηνύματα')}</div><div>επιλέχθηκαν</div></div>`;
@@ -459,7 +471,8 @@ let showToken = 0;
 const showRow = debounce(async (r, quiet) => {
   if (S.current === OUTBOX) return showOutboxItem(r.latest);
   const sig = r.key + '#' + r.members.length;
-  if (S.shownKey === sig) return;
+  if (S.shownKey === sig || S.loadingSig === sig) return;
+  S.loadingSig = sig;
   const token = ++showToken;
   const reader = $('#reader');
   if (!quiet || !S.shownKey) reader.innerHTML = `<div class="loading-center">${ICONS.spinner}</div>`;
@@ -467,7 +480,15 @@ const showRow = debounce(async (r, quiet) => {
   let msgs;
   try {
     msgs = await Promise.all(members.slice(0, 12).map((m) => api.invoke('message:get', { path: m.path, uid: m.uid })));
-  } catch (e) { if (token === showToken) reader.innerHTML = `<div class="reader-empty" style="font-size:13px">${esc(e.message)}</div>`; return; }
+  } catch (e) {
+    if (S.loadingSig === sig) S.loadingSig = null;
+    if (token === showToken) {
+      reader.innerHTML = `<div class="reader-empty" style="font-size:13px;flex-direction:column;gap:10px"><div>${esc(e.message)}</div><button class="btn" id="retry-msg">Δοκιμή ξανά</button></div>`;
+      $('#retry-msg').onclick = () => showRow(r);
+    }
+    return;
+  }
+  if (S.loadingSig === sig) S.loadingSig = null;
   if (token !== showToken) return;
   S.shownKey = sig;
   let changed = false;
@@ -1171,11 +1192,26 @@ function setupEvents() {
   document.addEventListener('keydown', handleKey);
 
   api.on('conn:status', (st) => { S.status = st; renderFooter(); });
-  api.on('mailbox:changed', debounce(({ path }) => {
+  api.on('mailbox:changed', debounce(({ path, light }) => {
     if (VIEWER) return;
-    refreshFolders();
-    if (path === '*' || path === S.current || S.current === FLAGGED || S.scope === 'all') reloadCurrent(true);
-  }, 400));
+    if (!light) refreshFolders();
+    if (path === '*' || path === S.current || (!light && (S.current === FLAGGED || S.scope === 'all'))) reloadCurrent(true);
+  }, 600));
+  api.on('flags:changed', ({ path, uid, flags }) => {
+    if (VIEWER) return;
+    const m = S.items.find((x) => x.path === path && x.uid === uid);
+    if (!m) return;
+    const seen = flags.includes('\\Seen');
+    if (m.seen !== seen) bumpUnseen(path, seen ? -1 : 1);
+    m.seen = seen; m.flagged = flags.includes('\\Flagged'); m.answered = flags.includes('\\Answered'); m.forwarded = flags.includes('$Forwarded');
+    updateRowFor(m); syncSelectionClassesOnly();
+  });
+  api.on('folders:status', (changed) => {
+    let any = false;
+    for (const f of S.folders) if (changed[f.path]) { f.unseen = changed[f.path].unseen; f.messages = changed[f.path].messages; any = true; }
+    if (any) { renderSidebar(); updateTitle(); updateBadge(); }
+  });
+  api.on('sync:progress', renderSync);
   api.on('mail:new', () => { if (!VIEWER) refreshFolders(); });
   api.on('select-message', async ({ path, uid }) => {
     if (VIEWER) return;
@@ -1395,7 +1431,19 @@ function showPrefs(tab = 'general', ruleDraft) {
         <label>Παρασκήνιο:</label><label class="check"><input type="checkbox" id="s-bg" ${st.runInBackground ? 'checked' : ''}> Συνέχιση στο system tray όταν κλείνει το παράθυρο</label>
         <label>Εκκίνηση:</label><label class="check"><input type="checkbox" id="s-login" ${st.startWithWindows ? 'checked' : ''}> Άνοιγμα με την εκκίνηση των Windows</label>
         <label>Εμφάνιση:</label><label class="check"><input type="checkbox" id="s-mat" ${st.translucentSidebar ? 'checked' : ''}> Ημιδιαφανής πλαϊνή στήλη (Windows 11)</label>
+        <label>Λήψη για χρήση<br>εκτός σύνδεσης:</label><select class="field" id="s-off" style="width:220px">
+          ${[['all', 'Όλα τα μηνύματα'], ['365', 'Τελευταίο έτος'], ['90', 'Τελευταίοι 3 μήνες'], ['30', 'Τελευταίες 30 ημέρες'], ['none', 'Μόνο όταν ανοίγω ένα μήνυμα']].map(([v, l]) => `<option value="${v}" ${String(st.offlineScope || 'all') === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+        <label></label><label class="check"><input type="checkbox" id="s-skipt" ${st.offlineSkipTrash !== false ? 'checked' : ''}> Παράλειψη Κάδου και Ανεπιθύμητων</label>
+        <label>Τοπικά δεδομένα:</label><div class="row-inline"><span id="s-size" class="hint">…</span><button class="btn" id="s-clear">Διαγραφή</button><button class="btn" id="s-log">Αρχείο καταγραφής</button></div>
       </div>`;
+      $('#s-off', pb).onchange = (e) => save({ offlineScope: e.target.value });
+      $('#s-skipt', pb).onchange = (e) => save({ offlineSkipTrash: e.target.checked });
+      api.invoke('storage:info').then((i) => { const el = $('#s-size', pb); if (el) el.textContent = fmtSize(i.bytes) + ' στον δίσκο'; }).catch(() => { });
+      $('#s-clear', pb).onclick = async () => {
+        if (!await confirmSheet('Διαγραφή τοπικών δεδομένων', 'Θα διαγραφούν τα μηνύματα που έχουν κατέβει στον υπολογιστή (όχι από τον διακομιστή) και θα ξεκινήσει νέα λήψη.', 'Διαγραφή', true)) return;
+        await safe(() => api.invoke('storage:clear')); toast('Τα τοπικά δεδομένα διαγράφηκαν'); ov.remove();
+      };
+      $('#s-log', pb).onclick = () => api.invoke('log:open');
       $('#s-conv', pb).onchange = (e) => { save({ conversations: e.target.checked }, true); S.shownKey = null; };
       $('#s-remote', pb).onchange = (e) => save({ loadRemoteContent: e.target.checked });
       $('#s-auth', pb).onchange = (e) => save({ showAuthWarnings: e.target.checked });
@@ -1514,6 +1562,32 @@ async function renderUpdatesTab(pb) {
   if (c) c.onclick = () => api.invoke('update:check').catch((e) => toast(e.message));
   const i = $('#u-install', pb);
   if (i) i.onclick = () => api.invoke('update:install');
+}
+
+function renderSync(st) {
+  S.sync = st;
+  const slot = $('#sync-slot');
+  if (!slot || !st) return;
+  const n = (x) => Number(x || 0).toLocaleString('el-GR');
+  if (st.state === 'downloading' && st.total > 0) {
+    const pct = Math.min(100, Math.round((st.done / st.total) * 100));
+    slot.innerHTML = `<div class="sync-bar">
+      <div class="sync-top"><span class="sync-title">${st.paused ? 'Η λήψη σε παύση' : 'Λήψη μηνυμάτων…'}</span>
+        <button class="sync-btn" id="sync-toggle" title="${st.paused ? 'Συνέχιση' : 'Παύση'}">${st.paused ? ICONS.play : ICONS.pause}</button></div>
+      <div class="progress"><div style="width:${pct}%"></div></div>
+      <div class="sync-sub">${n(st.done)} από ${n(st.total)} · απομένουν ${n(st.total - st.done)}${st.folder ? ` · ${esc(st.folder)}` : ''}</div></div>`;
+  } else if (st.state === 'checking') {
+    slot.innerHTML = `<div class="sync-bar"><div class="sync-top"><span class="sync-title"><span class="st-ic">${ICONS.spinner}</span> Ενημέρωση φακέλων…</span></div>${st.folder ? `<div class="sync-sub">${esc(st.folder)}</div>` : ''}</div>`;
+  } else if (st.paused) {
+    slot.innerHTML = `<div class="sync-bar"><div class="sync-top"><span class="sync-title">Η λήψη μηνυμάτων είναι σε παύση</span><button class="sync-btn" id="sync-toggle" title="Συνέχιση">${ICONS.play}</button></div></div>`;
+  } else if (st.error) {
+    slot.innerHTML = `<div class="sync-bar err"><div class="sync-top"><span class="sync-title">Η λήψη διακόπηκε</span><button class="sync-btn" id="sync-retry" title="Δοκιμή ξανά">${ICONS.getMail}</button></div><div class="sync-sub">${esc(st.error)}</div></div>`;
+  } else slot.innerHTML = '';
+  const t = $('#sync-toggle');
+  if (t) t.onclick = () => api.invoke('sync:control', { pause: !st.paused }).then(renderSync);
+  const r = $('#sync-retry');
+  if (r) r.onclick = () => api.invoke('sync:control', { now: true });
+  if (st.state === 'idle' && st.at) { S.lastSync = new Date(st.at); renderFooter(); }
 }
 
 function renderUpdate(u) {
